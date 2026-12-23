@@ -81,10 +81,3 @@ systemctl --user start waytuberd.service
 install -m 755 contrib/scripts/waytuber-shim.sh ~/.local/bin/waytuber
 waytuber status
 ```
-
-## Hyprland / Waybar / GNOME Integration
-
-Ready-to-use snippets live in `contrib/examples/`:
-- `contrib/examples/hyprland.conf`
-- `contrib/examples/waybar.jsonc`
-- `contrib/examples/gnome-extension-dbus.js`
