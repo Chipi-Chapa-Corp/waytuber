@@ -110,6 +110,52 @@ fn run_capture_loop(
     let context = pw::context::ContextBox::new(mainloop.loop_(), None)?;
     let core = context.connect_fd(fd, None)?;
 
+    let target_node_id = Rc::new(Cell::new(None::<u32>));
+    let target_cb = target_node_id.clone();
+    let registry = core.get_registry()?;
+    let _reg_listener = registry
+        .add_listener_local()
+        .global(move |global| {
+            if target_cb.get().is_some() {
+                return;
+            }
+            if global.type_ != pw::types::ObjectType::Node {
+                return;
+            }
+            let Some(props) = global.props else {
+                return;
+            };
+            let is_video_source = props.get("media.class") == Some("Video/Source");
+            let is_self = props.get("node.name") == Some("waytuber-camera")
+                || props.get("device.api") == Some("waytuber");
+            if is_video_source && !is_self {
+                tracing::info!(
+                    node_id = global.id,
+                    name = props.get("node.description").unwrap_or("unknown"),
+                    "selected physical camera via Camera portal"
+                );
+                target_cb.set(Some(global.id));
+            }
+        })
+        .register();
+
+    let done = Rc::new(Cell::new(false));
+    let done_cb = done.clone();
+    let pending = core.sync(0)?;
+    let _core_listener = core
+        .add_listener_local()
+        .done(move |_, seq| {
+            if seq == pending {
+                done_cb.set(true);
+            }
+        })
+        .register();
+    while !done.get() {
+        mainloop
+            .loop_()
+            .iterate(pw::loop_::Timeout::Finite(std::time::Duration::from_millis(20)));
+    }
+
     let props = pw::properties::properties! {
         *pw::keys::MEDIA_TYPE => "Video",
         *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -121,8 +167,10 @@ fn run_capture_loop(
     let stream = pw::stream::StreamBox::new(&core, "waytuber-portal-tracker", props)?;
     let width_cell = Rc::new(Cell::new(320u32));
     let height_cell = Rc::new(Cell::new(240u32));
+    let is_yuy2_cell = Rc::new(Cell::new(false));
     let width_cb = width_cell.clone();
     let height_cb = height_cell.clone();
+    let yuy2_cb = is_yuy2_cell.clone();
     let tele_state = telemetry.clone();
     let tele_proc = telemetry.clone();
 
@@ -145,6 +193,7 @@ fn run_capture_loop(
                         width_cb.set(s.width);
                         height_cb.set(s.height);
                     }
+                    yuy2_cb.set(info.format() == spa::param::video::VideoFormat::YUY2);
                 }
             }
         })
@@ -161,7 +210,9 @@ fn run_capture_loop(
             };
             let w = width_cell.get() as usize;
             let h = height_cell.get() as usize;
-            if w < 16 || h < 16 || raw.len() < w * h * 4 {
+            let is_yuy2 = is_yuy2_cell.get();
+            let bpp = if is_yuy2 { 2 } else { 4 };
+            if w < 16 || h < 16 || raw.len() < w * h * bpp {
                 return;
             }
 
@@ -171,25 +222,40 @@ fn run_capture_loop(
             let step = 8usize;
             for y in (h / 6..(h * 5) / 6).step_by(step) {
                 for x in (w / 6..(w * 5) / 6).step_by(step) {
-                    let idx = (y * w + x) * 4;
-                    let b = raw[idx] as f32;
-                    let g = raw[idx + 1] as f32;
-                    let r = raw[idx + 2] as f32;
-                    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                    let skin_like = if r > 80.0 && r > g && g > b * 0.85 {
-                        2.5
+                    let weight = if is_yuy2 {
+                        let idx = (y * w + (x & !1)) * 2;
+                        let y_val = raw[idx] as f32;
+                        let u_val = raw[idx + 1] as f32;
+                        let v_val = raw[idx + 3] as f32;
+                        let skin_like = if (77.0..=127.0).contains(&u_val)
+                            && (133.0..=173.0).contains(&v_val)
+                        {
+                            3.0
+                        } else {
+                            0.25
+                        };
+                        (y_val / 255.0) * skin_like
                     } else {
-                        0.4
+                        let idx = (y * w + x) * 4;
+                        let b = raw[idx] as f32;
+                        let g = raw[idx + 1] as f32;
+                        let r = raw[idx + 2] as f32;
+                        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+                        let skin_like = if r > 80.0 && r > g && g > b * 0.85 {
+                            2.5
+                        } else {
+                            0.35
+                        };
+                        (luma / 255.0) * skin_like
                     };
-                    let weight = (luma / 255.0) * skin_like;
                     sum_x += (x as f32 / w as f32 - 0.5) * weight;
                     sum_y += (y as f32 / h as f32 - 0.5) * weight;
                     sum_w += weight;
                 }
             }
             if sum_w > 1.0 {
-                let yaw = (sum_x / sum_w * 1.4).clamp(-0.45, 0.45);
-                let pitch = (-sum_y / sum_w * 1.1).clamp(-0.35, 0.35);
+                let yaw = (-sum_x / sum_w * 2.2).clamp(-0.5, 0.5);
+                let pitch = (-sum_y / sum_w * 1.6).clamp(-0.35, 0.35);
                 tele_proc.yaw_hint.store(yaw.to_bits(), Ordering::Relaxed);
                 tele_proc
                     .pitch_hint
@@ -216,7 +282,9 @@ fn run_capture_loop(
             Choice,
             Enum,
             Id,
-            spa::param::video::VideoFormat::BGRx,
+            spa::param::video::VideoFormat::YUY2,
+            spa::param::video::VideoFormat::YUY2,
+            spa::param::video::VideoFormat::BGRA,
             spa::param::video::VideoFormat::BGRx,
             spa::param::video::VideoFormat::RGBA
         ),
@@ -226,8 +294,8 @@ fn run_capture_loop(
             Range,
             Rectangle,
             spa::utils::Rectangle {
-                width: 320,
-                height: 240
+                width: 640,
+                height: 480
             },
             spa::utils::Rectangle {
                 width: 160,
@@ -247,7 +315,7 @@ fn run_capture_loop(
 
     stream.connect(
         spa::utils::Direction::Input,
-        None,
+        target_node_id.get(),
         pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
         &mut params,
     )?;

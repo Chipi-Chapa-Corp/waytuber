@@ -18,6 +18,14 @@ pub struct FrameExchange {
     height: AtomicU32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Bgra,
+    Rgba,
+    Bgrx,
+    Yuy2,
+}
+
 impl FrameExchange {
     pub fn new(width: u32, height: u32) -> Self {
         Self {
@@ -38,33 +46,67 @@ impl FrameExchange {
         }
     }
 
-    fn copy_to_pipewire(&self, dst: &mut [u8], width: u32, height: u32, is_rgba: bool) -> bool {
-        let Ok(guard) = self.rgba.try_lock() else {
-            return false;
-        };
+    fn copy_to_pipewire(&self, dst: &mut [u8], width: u32, height: u32, fmt: OutputFormat) -> Option<(i32, u32)> {
+        let guard = self.rgba.try_lock().ok()?;
         if self.width.load(Ordering::Acquire) != width
             || self.height.load(Ordering::Acquire) != height
         {
-            return false;
+            return None;
         }
-        let expected = (width * height * 4) as usize;
-        if guard.len() < expected || dst.len() < expected {
-            return false;
+        let expected_rgba = (width * height * 4) as usize;
+        if guard.len() < expected_rgba {
+            return None;
         }
-        if is_rgba {
-            dst[..expected].copy_from_slice(&guard[..expected]);
-        } else {
-            for (s, d) in guard[..expected]
-                .chunks_exact(4)
-                .zip(dst[..expected].chunks_exact_mut(4))
-            {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
+        match fmt {
+            OutputFormat::Rgba => {
+                if dst.len() < expected_rgba {
+                    return None;
+                }
+                dst[..expected_rgba].copy_from_slice(&guard[..expected_rgba]);
+                Some(((width * 4) as i32, expected_rgba as u32))
+            }
+            OutputFormat::Bgra | OutputFormat::Bgrx => {
+                if dst.len() < expected_rgba {
+                    return None;
+                }
+                let force_opaque = fmt == OutputFormat::Bgrx;
+                for (s, d) in guard[..expected_rgba]
+                    .chunks_exact(4)
+                    .zip(dst[..expected_rgba].chunks_exact_mut(4))
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = if force_opaque { 255 } else { s[3] };
+                }
+                Some(((width * 4) as i32, expected_rgba as u32))
+            }
+            OutputFormat::Yuy2 => {
+                let expected_yuy2 = (width * height * 2) as usize;
+                if dst.len() < expected_yuy2 {
+                    return None;
+                }
+                for (pair, out) in guard[..expected_rgba]
+                    .chunks_exact(8)
+                    .zip(dst[..expected_yuy2].chunks_exact_mut(4))
+                {
+                    let (r0, g0, b0) = (pair[0] as i32, pair[1] as i32, pair[2] as i32);
+                    let (r1, g1, b1) = (pair[4] as i32, pair[5] as i32, pair[6] as i32);
+                    let y0 = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                    let y1 = (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                    let r = (r0 + r1) >> 1;
+                    let g = (g0 + g1) >> 1;
+                    let b = (b0 + b1) >> 1;
+                    let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+                    let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+                    out[0] = y0;
+                    out[1] = u;
+                    out[2] = y1;
+                    out[3] = v;
+                }
+                Some(((width * 2) as i32, expected_yuy2 as u32))
             }
         }
-        true
     }
 }
 
@@ -176,17 +218,19 @@ fn run_camera_loop(
         "device.api" => "waytuber",
         "device.class" => "video/capture",
         "node.virtual" => "true",
+        "node.pause-on-idle" => "false",
+        "priority.session" => "1000",
     };
 
     let stream = pw::stream::StreamRc::new(core, &config.node_name, props)?;
 
-    let negotiated_rgba = Rc::new(Cell::new(false));
+    let negotiated_fmt = Rc::new(Cell::new(OutputFormat::Bgra));
     let negotiated_w = Rc::new(Cell::new(config.width));
     let negotiated_h = Rc::new(Cell::new(config.height));
 
     let streaming_cb = streaming.clone();
     let node_id_cb = node_id.clone();
-    let negotiated_rgba_cb = negotiated_rgba.clone();
+    let negotiated_fmt_cb = negotiated_fmt.clone();
     let negotiated_w_cb = negotiated_w.clone();
     let negotiated_h_cb = negotiated_h.clone();
     let cfg_w = config.width;
@@ -212,25 +256,30 @@ fn run_camera_loop(
             };
             let mut info = spa::param::video::VideoInfoRaw::new();
             if info.parse(param).is_ok() {
-                let is_rgba = matches!(
-                    info.format(),
-                    spa::param::video::VideoFormat::RGBA | spa::param::video::VideoFormat::RGBx
-                );
+                let fmt = match info.format() {
+                    spa::param::video::VideoFormat::RGBA | spa::param::video::VideoFormat::RGBx => {
+                        OutputFormat::Rgba
+                    }
+                    spa::param::video::VideoFormat::YUY2 => OutputFormat::Yuy2,
+                    spa::param::video::VideoFormat::BGRx => OutputFormat::Bgrx,
+                    _ => OutputFormat::Bgra,
+                };
+                let bpp = if fmt == OutputFormat::Yuy2 { 2 } else { 4 };
                 let size = info.size();
                 let w = if size.width > 0 { size.width } else { cfg_w };
                 let h = if size.height > 0 { size.height } else { cfg_h };
-                negotiated_rgba_cb.set(is_rgba);
+                negotiated_fmt_cb.set(fmt);
                 negotiated_w_cb.set(w);
                 negotiated_h_cb.set(h);
 
-                let stride = (w * 4) as i32;
-                let buf_size = (w * h * 4) as i32;
+                let stride = (w * bpp) as i32;
+                let buf_size = (w * h * bpp) as i32;
                 let buf_pod = build_buffers_pod(buf_size, stride);
                 let mut params = [Pod::from_bytes(&buf_pod).expect("valid buffers pod")];
                 if let Err(err) = stream.update_params(&mut params) {
                     tracing::warn!("updating PipeWire buffer params failed: {err}");
                 }
-                tracing::info!(width = w, height = h, rgba = is_rgba, "PipeWire camera format negotiated");
+                tracing::info!(width = w, height = h, format = ?info.format(), "PipeWire camera format negotiated");
             }
         })
         .register()?;
@@ -255,7 +304,7 @@ fn run_camera_loop(
     let stream_timer = stream.clone();
     let exchange_timer = exchange.clone();
     let streaming_timer = streaming.clone();
-    let negotiated_rgba_timer = negotiated_rgba.clone();
+    let negotiated_fmt_timer = negotiated_fmt.clone();
     let negotiated_w_timer = negotiated_w.clone();
     let negotiated_h_timer = negotiated_h.clone();
     let node_id_timer = node_id.clone();
@@ -273,24 +322,24 @@ fn run_camera_loop(
         };
         let w = negotiated_w_timer.get();
         let h = negotiated_h_timer.get();
-        let is_rgba = negotiated_rgba_timer.get();
-        let stride = (w * 4) as i32;
-        let size = w * h * 4;
+        let fmt = negotiated_fmt_timer.get();
+        let bpp = if fmt == OutputFormat::Yuy2 { 2 } else { 4 };
+        let default_stride = (w * bpp) as i32;
+        let default_size = w * h * bpp;
 
         let datas = buffer.datas_mut();
         if datas.is_empty() {
             return;
         }
         let data = &mut datas[0];
-        let copied = if let Some(slice) = data.data() {
-            exchange_timer.copy_to_pipewire(slice, w, h, is_rgba)
-        } else {
-            false
-        };
+        let (stride, size) = data
+            .data()
+            .and_then(|slice| exchange_timer.copy_to_pipewire(slice, w, h, fmt))
+            .unwrap_or((default_stride, default_size));
         let chunk = data.chunk_mut();
         *chunk.offset_mut() = 0;
         *chunk.stride_mut() = stride;
-        *chunk.size_mut() = if copied { size } else { size };
+        *chunk.size_mut() = size;
     });
 
     let period_ns = 1_000_000_000u64 / config.fps.clamp(5, 120) as u64;
@@ -331,9 +380,11 @@ fn build_format_pod(width: u32, height: u32, fps: u32) -> Vec<u8> {
             Choice,
             Enum,
             Id,
-            spa::param::video::VideoFormat::BGRx,
-            spa::param::video::VideoFormat::BGRx,
+            spa::param::video::VideoFormat::BGRA,
+            spa::param::video::VideoFormat::BGRA,
             spa::param::video::VideoFormat::RGBA,
+            spa::param::video::VideoFormat::YUY2,
+            spa::param::video::VideoFormat::BGRx,
             spa::param::video::VideoFormat::RGBx
         ),
         spa::pod::property!(
