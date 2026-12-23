@@ -496,9 +496,41 @@ struct TexTransformBinding {
 
 struct NodeRest {
     parent: Option<usize>,
+    children: Vec<usize>,
     translation: Vec3,
     rotation: Quat,
     scale: Vec3,
+}
+
+#[derive(Clone)]
+enum SpringColliderShape {
+    Sphere { offset: Vec3, radius: f32 },
+    Capsule { offset: Vec3, tail: Vec3, radius: f32 },
+}
+
+#[derive(Clone)]
+struct SpringCollider {
+    node: usize,
+    shape: SpringColliderShape,
+}
+
+struct SpringJointState {
+    node: usize,
+    hit_radius: f32,
+    stiffness: f32,
+    gravity_power: f32,
+    gravity_dir: Vec3,
+    drag_force: f32,
+    bone_axis: Vec3,
+    bone_length: f32,
+    current_tail: Vec3,
+    prev_tail: Vec3,
+}
+
+struct SpringChain {
+    center_node: Option<usize>,
+    colliders: Vec<usize>,
+    joints: Vec<SpringJointState>,
 }
 
 struct GpuSkin {
@@ -540,7 +572,12 @@ pub struct VrmAvatar {
     target: Option<OffscreenTarget>,
     nodes: Vec<NodeRest>,
     topo_order: Vec<usize>,
+    rest_world_rot: Vec<Quat>,
+    local_mats: Vec<Mat4>,
     world_mats: Vec<Mat4>,
+    bone_rot_state: HashMap<usize, Quat>,
+    spring_colliders: Vec<SpringCollider>,
+    spring_chains: Vec<SpringChain>,
     skins: Vec<GpuSkin>,
     identity_skin_bg: wgpu::BindGroup,
     primitives: Vec<GpuPrimitive>,
@@ -609,6 +646,7 @@ impl VrmAvatar {
         let mut nodes: Vec<NodeRest> = (0..node_count)
             .map(|_| NodeRest {
                 parent: None,
+                children: Vec::new(),
                 translation: Vec3::ZERO,
                 rotation: Quat::IDENTITY,
                 scale: Vec3::ONE,
@@ -621,23 +659,34 @@ impl VrmAvatar {
             nodes[node.index()].rotation = Quat::from_xyzw(r[0], r[1], r[2], r[3]);
             nodes[node.index()].scale = Vec3::from_array(s);
             for child in node.children() {
+                nodes[node.index()].children.push(child.index());
                 nodes[child.index()].parent = Some(node.index());
             }
         }
 
         let topo_order = compute_topo_order(&nodes);
+        let mut local_mats = vec![Mat4::IDENTITY; node_count];
         let mut world_mats = vec![Mat4::IDENTITY; node_count];
+        let mut rest_world_rot = vec![Quat::IDENTITY; node_count];
         for &idx in &topo_order {
             let local = Mat4::from_scale_rotation_translation(
                 nodes[idx].scale,
                 nodes[idx].rotation,
                 nodes[idx].translation,
             );
+            local_mats[idx] = local;
             world_mats[idx] = match nodes[idx].parent {
                 Some(p) => world_mats[p] * local,
                 None => local,
             };
+            rest_world_rot[idx] = match nodes[idx].parent {
+                Some(p) => (rest_world_rot[p] * nodes[idx].rotation).normalize(),
+                None => nodes[idx].rotation.normalize(),
+            };
         }
+
+        let (spring_colliders, spring_chains) =
+            parse_spring_bones(&raw_json, &nodes, &world_mats);
 
         let (_, identity_skin_bg) = gpu.create_skin_buffer(1);
         let mut skins = Vec::new();
@@ -856,21 +905,21 @@ impl VrmAvatar {
         let center = (min_bound + max_bound) * 0.5;
         let (camera_focus, camera_distance) = if let Some(&h_idx) = human_bones.get("head") {
             let head_pos = world_mats[h_idx].transform_point3(Vec3::ZERO);
-            let focus = Vec3::new(head_pos.x, head_pos.y + 0.06, head_pos.z);
+            let focus = Vec3::new(head_pos.x, head_pos.y - 0.04, head_pos.z);
             let dist = if size.y > 0.9 {
-                0.86
+                1.22
             } else {
                 (size.length() * 1.6).max(0.55)
             };
             (focus, dist)
         } else {
             let focus = if size.y > 0.9 {
-                Vec3::new(center.x, max_bound.y - size.y * 0.2, center.z)
+                Vec3::new(center.x, max_bound.y - size.y * 0.25, center.z)
             } else {
                 center
             };
             let dist = if size.y > 0.9 {
-                0.92
+                1.22
             } else {
                 (size.length() * 1.5).max(0.55)
             };
@@ -913,7 +962,12 @@ impl VrmAvatar {
             target: None,
             nodes,
             topo_order,
+            rest_world_rot,
+            local_mats,
             world_mats,
+            bone_rot_state: HashMap::new(),
+            spring_colliders,
+            spring_chains,
             skins,
             identity_skin_bg,
             primitives,
@@ -928,7 +982,7 @@ impl VrmAvatar {
         })
     }
 
-    fn update_skeleton(&mut self, tracking: &TrackingFrame, pose: &PoseOverride) {
+    fn update_skeleton(&mut self, dt: f32, tracking: &TrackingFrame, pose: &PoseOverride) {
         let sign = self.facing_z_sign;
         let yaw = (tracking.head_yaw + pose.yaw_deg.to_radians()) * sign;
         let pitch = -(tracking.head_pitch + pose.pitch_deg.to_radians());
@@ -940,7 +994,15 @@ impl VrmAvatar {
         let breath = tracking.breath;
         let sway = tracking.body_sway;
 
-        let mut bone_rot: HashMap<usize, Quat> = HashMap::new();
+        let to_model_norm = |q: Quat| -> Quat {
+            if self.is_vrm1 {
+                q
+            } else {
+                Quat::from_xyzw(-q.x, q.y, -q.z, q.w)
+            }
+        };
+
+        let mut target_norm_rot: HashMap<usize, Quat> = HashMap::new();
         let mut bone_pos: HashMap<usize, Vec3> = HashMap::new();
 
         if let Some(&idx) = self.human_bones.get("hips") {
@@ -953,74 +1015,123 @@ impl VrmAvatar {
                 ),
             );
         }
+
+        let spine_base = Quat::from_euler(
+            glam::EulerRot::YXZ,
+            yaw * 0.12,
+            pitch * 0.12 + (breath - 0.5) * 0.018,
+            roll * 0.12 + sway * 0.015,
+        );
         if let Some(&idx) = self.human_bones.get("spine") {
-            bone_rot.insert(
-                idx,
-                Quat::from_euler(
-                    glam::EulerRot::YXZ,
-                    yaw * 0.12,
-                    pitch * 0.12 + (breath - 0.5) * 0.018,
-                    roll * 0.12 + sway * 0.015,
-                ),
-            );
+            let tracked = tracking
+                .bone_rotations
+                .get("spine")
+                .map(|q| to_model_norm(Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize()))
+                .unwrap_or(Quat::IDENTITY);
+            target_norm_rot.insert(idx, (spine_base * tracked).normalize());
         }
         if let Some(&idx) = self.human_bones.get("chest") {
-            bone_rot.insert(
-                idx,
-                Quat::from_euler(
-                    glam::EulerRot::YXZ,
-                    yaw * 0.16,
-                    pitch * 0.16 + (breath - 0.5) * 0.022,
-                    roll * 0.16,
-                ),
+            let chest_base = Quat::from_euler(
+                glam::EulerRot::YXZ,
+                yaw * 0.16,
+                pitch * 0.16 + (breath - 0.5) * 0.022,
+                roll * 0.16,
             );
+            let tracked = tracking
+                .bone_rotations
+                .get("chest")
+                .map(|q| to_model_norm(Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize()))
+                .unwrap_or(Quat::IDENTITY);
+            target_norm_rot.insert(idx, (chest_base * tracked).normalize());
         }
         if let Some(&idx) = self.human_bones.get("neck") {
-            bone_rot.insert(
+            target_norm_rot.insert(
                 idx,
                 Quat::from_euler(glam::EulerRot::YXZ, yaw * 0.28, pitch * 0.28, roll * 0.28),
             );
         }
         if let Some(&idx) = self.human_bones.get("head") {
-            bone_rot.insert(
+            target_norm_rot.insert(
                 idx,
                 Quat::from_euler(glam::EulerRot::YXZ, yaw * 0.52, pitch * 0.52, roll * 0.52),
             );
         }
 
-        let arm_down = if self.is_vrm1 { 1.18f32 } else { 1.18f32 };
-        if let Some(&idx) = self.human_bones.get("leftUpperArm") {
-            bone_rot.insert(
-                idx,
-                Quat::from_euler(
+        let arm_down = 1.24f32;
+        let default_arms: [(&str, Quat); 4] = [
+            (
+                "leftUpperArm",
+                to_model_norm(Quat::from_euler(
                     glam::EulerRot::ZXY,
-                    -arm_down + (breath - 0.5) * 0.03,
+                    -arm_down + (breath - 0.5) * 0.025,
+                    -0.05,
                     0.06,
-                    0.1,
-                ),
-            );
-        }
-        if let Some(&idx) = self.human_bones.get("rightUpperArm") {
-            bone_rot.insert(
-                idx,
-                Quat::from_euler(
+                )),
+            ),
+            (
+                "rightUpperArm",
+                to_model_norm(Quat::from_euler(
                     glam::EulerRot::ZXY,
-                    arm_down - (breath - 0.5) * 0.03,
-                    0.06,
-                    -0.1,
-                ),
-            );
+                    arm_down - (breath - 0.5) * 0.025,
+                    -0.05,
+                    -0.06,
+                )),
+            ),
+            (
+                "leftLowerArm",
+                to_model_norm(Quat::from_euler(glam::EulerRot::YXZ, -0.18, 0.0, -0.06)),
+            ),
+            (
+                "rightLowerArm",
+                to_model_norm(Quat::from_euler(glam::EulerRot::YXZ, 0.18, 0.0, 0.06)),
+            ),
+        ];
+
+        for (name, rest_pose) in default_arms {
+            if let Some(&idx) = self.human_bones.get(name) {
+                let q = tracking
+                    .bone_rotations
+                    .get(name)
+                    .map(|raw| {
+                        let q = Quat::from_xyzw(raw[0], raw[1], raw[2], raw[3]);
+                        if q.length_squared() > 1e-8 {
+                            to_model_norm(q.normalize())
+                        } else {
+                            rest_pose
+                        }
+                    })
+                    .unwrap_or(rest_pose);
+                target_norm_rot.insert(idx, q);
+            }
         }
-        if let Some(&idx) = self.human_bones.get("leftLowerArm") {
-            bone_rot.insert(idx, Quat::from_euler(glam::EulerRot::YXZ, -0.15, 0.0, -0.12));
-        }
-        if let Some(&idx) = self.human_bones.get("rightLowerArm") {
-            bone_rot.insert(idx, Quat::from_euler(glam::EulerRot::YXZ, 0.15, 0.0, 0.12));
+
+        for (bone_name, raw) in &tracking.bone_rotations {
+            if matches!(
+                bone_name.as_str(),
+                "head"
+                    | "neck"
+                    | "spine"
+                    | "chest"
+                    | "leftEye"
+                    | "rightEye"
+                    | "leftUpperArm"
+                    | "rightUpperArm"
+                    | "leftLowerArm"
+                    | "rightLowerArm"
+            ) {
+                continue;
+            }
+            if let Some(&idx) = self.human_bones.get(bone_name) {
+                let q = Quat::from_xyzw(raw[0], raw[1], raw[2], raw[3]);
+                if q.length_squared() > 1e-8 {
+                    target_norm_rot.insert(idx, to_model_norm(q.normalize()));
+                }
+            }
         }
 
         for eye_name in ["leftEye", "rightEye"] {
             if let Some(&idx) = self.human_bones.get(eye_name) {
-                bone_rot.insert(
+                target_norm_rot.insert(
                     idx,
                     Quat::from_euler(
                         glam::EulerRot::YXZ,
@@ -1032,16 +1143,47 @@ impl VrmAvatar {
             }
         }
 
+        let alpha = 1.0 - (-16.0 * dt.clamp(0.001, 0.1)).exp();
+        let mut active_indices: Vec<usize> = self.bone_rot_state.keys().copied().collect();
+        for &idx in target_norm_rot.keys() {
+            if !self.bone_rot_state.contains_key(&idx) {
+                active_indices.push(idx);
+            }
+        }
+        for idx in active_indices {
+            let desired = target_norm_rot.get(&idx).copied().unwrap_or(Quat::IDENTITY);
+            let next = match self.bone_rot_state.get(&idx).copied() {
+                Some(prev) => prev.slerp(desired, alpha),
+                None => desired,
+            };
+            if target_norm_rot.contains_key(&idx) || next.angle_between(Quat::IDENTITY) > 0.003 {
+                self.bone_rot_state.insert(idx, next);
+            } else {
+                self.bone_rot_state.remove(&idx);
+            }
+        }
+
         for &idx in &self.topo_order {
             let rest = &self.nodes[idx];
             let t = rest.translation + bone_pos.get(&idx).copied().unwrap_or(Vec3::ZERO);
-            let r = rest.rotation * bone_rot.get(&idx).copied().unwrap_or(Quat::IDENTITY);
+            let r = if let Some(&q_norm) = self.bone_rot_state.get(&idx) {
+                let parent_rest_rot = rest
+                    .parent
+                    .map(|p| self.rest_world_rot[p])
+                    .unwrap_or(Quat::IDENTITY);
+                (parent_rest_rot.inverse() * q_norm * self.rest_world_rot[idx]).normalize()
+            } else {
+                rest.rotation
+            };
             let local = Mat4::from_scale_rotation_translation(rest.scale, r, t);
+            self.local_mats[idx] = local;
             self.world_mats[idx] = match rest.parent {
                 Some(p) => self.world_mats[p] * local,
                 None => local,
             };
         }
+
+        self.step_spring_bones(dt);
 
         for skin in &mut self.skins {
             for (i, (&joint_node, &ibm)) in skin
@@ -1056,6 +1198,159 @@ impl VrmAvatar {
             self.gpu
                 .queue
                 .write_buffer(&skin.buffer, 0, bytemuck::cast_slice(&skin.scratch));
+        }
+    }
+
+    fn propagate_subtree_world(&mut self, root: usize) {
+        let mut stack = vec![root];
+        while let Some(idx) = stack.pop() {
+            let parent_mat = self.nodes[idx]
+                .parent
+                .map(|p| self.world_mats[p])
+                .unwrap_or(Mat4::IDENTITY);
+            self.world_mats[idx] = parent_mat * self.local_mats[idx];
+            for &child in &self.nodes[idx].children {
+                stack.push(child);
+            }
+        }
+    }
+
+    fn step_spring_bones(&mut self, dt: f32) {
+        if self.spring_chains.is_empty() {
+            return;
+        }
+        let step_dt = dt.clamp(0.001, 0.05);
+
+        let collider_world: Vec<(Vec3, Option<Vec3>, f32)> = self
+            .spring_colliders
+            .iter()
+            .map(|c| {
+                let m = self.world_mats[c.node];
+                match c.shape {
+                    SpringColliderShape::Sphere { offset, radius } => {
+                        (m.transform_point3(offset), None, radius)
+                    }
+                    SpringColliderShape::Capsule {
+                        offset,
+                        tail,
+                        radius,
+                    } => (
+                        m.transform_point3(offset),
+                        Some(m.transform_point3(tail)),
+                        radius,
+                    ),
+                }
+            })
+            .collect();
+
+        for chain_idx in 0..self.spring_chains.len() {
+            let center_mat = self.spring_chains[chain_idx]
+                .center_node
+                .map(|c| self.world_mats[c])
+                .unwrap_or(Mat4::IDENTITY);
+            let center_inv = center_mat.inverse();
+            let collider_ids = self.spring_chains[chain_idx].colliders.clone();
+            let joint_count = self.spring_chains[chain_idx].joints.len();
+
+            for j_idx in 0..joint_count {
+                let (
+                    node,
+                    hit_radius,
+                    stiffness,
+                    gravity_power,
+                    gravity_dir,
+                    drag_force,
+                    bone_axis,
+                    bone_length,
+                    curr_center,
+                    prev_center,
+                ) = {
+                    let j = &self.spring_chains[chain_idx].joints[j_idx];
+                    (
+                        j.node,
+                        j.hit_radius,
+                        j.stiffness,
+                        j.gravity_power,
+                        j.gravity_dir,
+                        j.drag_force,
+                        j.bone_axis,
+                        j.bone_length,
+                        j.current_tail,
+                        j.prev_tail,
+                    )
+                };
+
+                let head_pos = self.world_mats[node].transform_point3(Vec3::ZERO);
+                let parent_rot = self.nodes[node]
+                    .parent
+                    .map(|p| extract_mat_rotation(self.world_mats[p]))
+                    .unwrap_or(Quat::IDENTITY);
+                let initial_world_rot = (parent_rot * self.nodes[node].rotation).normalize();
+                let rest_dir = (initial_world_rot * bone_axis).normalize_or_zero();
+                if rest_dir.length_squared() < 1e-6 {
+                    continue;
+                }
+
+                let curr_w = center_mat.transform_point3(curr_center);
+                let prev_w = center_mat.transform_point3(prev_center);
+
+                let inertia = (curr_w - prev_w) * (1.0 - drag_force.clamp(0.0, 1.0));
+                let stiffness_force = rest_dir * (stiffness * step_dt);
+                let external_force = gravity_dir * (gravity_power * step_dt);
+
+                let mut next_tail = curr_w + inertia + stiffness_force + external_force;
+                let dir = (next_tail - head_pos).normalize_or_zero();
+                next_tail = if dir.length_squared() > 1e-6 {
+                    head_pos + dir * bone_length
+                } else {
+                    head_pos + rest_dir * bone_length
+                };
+
+                for &cid in &collider_ids {
+                    if let Some(&(a, maybe_b, radius)) = collider_world.get(cid) {
+                        let min_dist = radius + hit_radius;
+                        let closest = match maybe_b {
+                            Some(b) => closest_point_on_segment(next_tail, a, b),
+                            None => a,
+                        };
+                        let diff = next_tail - closest;
+                        let dist_sq = diff.length_squared();
+                        if dist_sq < min_dist * min_dist {
+                            let push = if dist_sq > 1e-10 {
+                                diff / dist_sq.sqrt()
+                            } else {
+                                rest_dir
+                            };
+                            next_tail = closest + push * min_dist;
+                            let re_dir = (next_tail - head_pos).normalize_or_zero();
+                            if re_dir.length_squared() > 1e-6 {
+                                next_tail = head_pos + re_dir * bone_length;
+                            }
+                        }
+                    }
+                }
+
+                let next_center = center_inv.transform_point3(next_tail);
+                {
+                    let j = &mut self.spring_chains[chain_idx].joints[j_idx];
+                    j.prev_tail = curr_center;
+                    j.current_tail = next_center;
+                }
+
+                let actual_dir = (next_tail - head_pos).normalize_or_zero();
+                if actual_dir.length_squared() > 1e-6 {
+                    let delta_world = Quat::from_rotation_arc(rest_dir, actual_dir);
+                    let new_world_rot = (delta_world * initial_world_rot).normalize();
+                    let new_local_rot = (parent_rot.inverse() * new_world_rot).normalize();
+                    let rest = &self.nodes[node];
+                    self.local_mats[node] = Mat4::from_scale_rotation_translation(
+                        rest.scale,
+                        new_local_rot,
+                        rest.translation,
+                    );
+                    self.propagate_subtree_world(node);
+                }
+            }
         }
     }
 
@@ -1158,7 +1453,7 @@ impl AvatarBackend for VrmAvatar {
             self.target = Some(OffscreenTarget::new(&self.gpu, ctx.width, ctx.height));
         }
 
-        self.update_skeleton(tracking, pose);
+        self.update_skeleton(ctx.dt, tracking, pose);
         let (morph_weights, tex_transforms) = self.evaluate_expressions(tracking, pose);
 
         let aspect = ctx.width as f32 / ctx.height.max(1) as f32;
@@ -1685,4 +1980,301 @@ fn parse_vrm_metadata(
         is_vrm1,
         material_shades,
     )
+}
+
+fn extract_mat_rotation(m: Mat4) -> Quat {
+    let (_, rot, _) = m.to_scale_rotation_translation();
+    rot.normalize()
+}
+
+fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq < 1e-10 {
+        return a;
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    a + ab * t
+}
+
+fn parse_vec3(val: Option<&serde_json::Value>, default: Vec3) -> Vec3 {
+    val.and_then(|v| v.as_array())
+        .filter(|a| a.len() >= 3)
+        .map(|a| {
+            Vec3::new(
+                a[0].as_f64().unwrap_or(default.x as f64) as f32,
+                a[1].as_f64().unwrap_or(default.y as f64) as f32,
+                a[2].as_f64().unwrap_or(default.z as f64) as f32,
+            )
+        })
+        .unwrap_or(default)
+}
+
+fn build_spring_joint(
+    node: usize,
+    tail_world: Vec3,
+    center_inv: Mat4,
+    world_mats: &[Mat4],
+    hit_radius: f32,
+    stiffness: f32,
+    gravity_power: f32,
+    gravity_dir: Vec3,
+    drag_force: f32,
+) -> Option<SpringJointState> {
+    if node >= world_mats.len() {
+        return None;
+    }
+    let head_world = world_mats[node].transform_point3(Vec3::ZERO);
+    let diff = tail_world - head_world;
+    let bone_length = diff.length();
+    if bone_length < 1e-4 {
+        return None;
+    }
+    let world_rot = extract_mat_rotation(world_mats[node]);
+    let bone_axis = (world_rot.inverse() * (diff / bone_length)).normalize_or_zero();
+    if bone_axis.length_squared() < 1e-6 {
+        return None;
+    }
+    let tail_center = center_inv.transform_point3(tail_world);
+    Some(SpringJointState {
+        node,
+        hit_radius,
+        stiffness,
+        gravity_power,
+        gravity_dir: gravity_dir.normalize_or_zero(),
+        drag_force,
+        bone_axis,
+        bone_length,
+        current_tail: tail_center,
+        prev_tail: tail_center,
+    })
+}
+
+fn parse_spring_bones(
+    raw: &serde_json::Value,
+    nodes: &[NodeRest],
+    world_mats: &[Mat4],
+) -> (Vec<SpringCollider>, Vec<SpringChain>) {
+    let mut colliders = Vec::new();
+    let mut chains = Vec::new();
+
+    if let Some(sb) = raw.pointer("/extensions/VRMC_springBone") {
+        if let Some(arr) = sb.get("colliders").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(node) = item.get("node").and_then(|v| v.as_u64()).map(|n| n as usize) else {
+                    continue;
+                };
+                if node >= world_mats.len() {
+                    continue;
+                }
+                let shape = if let Some(s) = item.pointer("/shape/sphere") {
+                    SpringColliderShape::Sphere {
+                        offset: parse_vec3(s.get("offset"), Vec3::ZERO),
+                        radius: s.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.05) as f32,
+                    }
+                } else if let Some(c) = item.pointer("/shape/capsule") {
+                    SpringColliderShape::Capsule {
+                        offset: parse_vec3(c.get("offset"), Vec3::ZERO),
+                        tail: parse_vec3(c.get("tail"), Vec3::ZERO),
+                        radius: c.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.05) as f32,
+                    }
+                } else {
+                    continue;
+                };
+                colliders.push(SpringCollider { node, shape });
+            }
+        }
+
+        let groups: Vec<Vec<usize>> = sb
+            .get("colliderGroups")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|g| {
+                        g.get("colliders")
+                            .and_then(|v| v.as_array())
+                            .map(|cs| {
+                                cs.iter()
+                                    .filter_map(|v| v.as_u64().map(|x| x as usize))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(springs) = sb.get("springs").and_then(|v| v.as_array()) {
+            for sp in springs {
+                let center_node = sp
+                    .get("center")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .filter(|&n| n < world_mats.len());
+                let center_inv = center_node
+                    .map(|c| world_mats[c].inverse())
+                    .unwrap_or(Mat4::IDENTITY);
+                let mut chain_colliders = Vec::new();
+                if let Some(cgs) = sp.get("colliderGroups").and_then(|v| v.as_array()) {
+                    for cg in cgs {
+                        if let Some(gi) = cg.as_u64().map(|x| x as usize) {
+                            if let Some(list) = groups.get(gi) {
+                                chain_colliders.extend_from_slice(list);
+                            }
+                        }
+                    }
+                }
+                let Some(j_arr) = sp.get("joints").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                let mut joints = Vec::new();
+                for pair in j_arr.windows(2) {
+                    let Some(node) = pair[0].get("node").and_then(|v| v.as_u64()).map(|n| n as usize) else {
+                        continue;
+                    };
+                    let Some(next_node) = pair[1].get("node").and_then(|v| v.as_u64()).map(|n| n as usize) else {
+                        continue;
+                    };
+                    if next_node >= world_mats.len() {
+                        continue;
+                    }
+                    let tail_world = world_mats[next_node].transform_point3(Vec3::ZERO);
+                    let hit_radius =
+                        pair[0].get("hitRadius").and_then(|v| v.as_f64()).unwrap_or(0.01) as f32;
+                    let stiffness =
+                        pair[0].get("stiffness").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                    let gravity_power =
+                        pair[0].get("gravityPower").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    let gravity_dir =
+                        parse_vec3(pair[0].get("gravityDir"), Vec3::new(0.0, -1.0, 0.0));
+                    let drag_force =
+                        pair[0].get("dragForce").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+
+                    if let Some(st) = build_spring_joint(
+                        node,
+                        tail_world,
+                        center_inv,
+                        world_mats,
+                        hit_radius,
+                        stiffness,
+                        gravity_power,
+                        gravity_dir,
+                        drag_force,
+                    ) {
+                        joints.push(st);
+                    }
+                }
+                if !joints.is_empty() {
+                    chains.push(SpringChain {
+                        center_node,
+                        colliders: chain_colliders,
+                        joints,
+                    });
+                }
+            }
+        }
+    } else if let Some(sec) = raw.pointer("/extensions/VRM/secondaryAnimation") {
+        let mut group_map: Vec<Vec<usize>> = Vec::new();
+        if let Some(cgs) = sec.get("colliderGroups").and_then(|v| v.as_array()) {
+            for cg in cgs {
+                let mut ids = Vec::new();
+                if let Some(node) = cg.get("node").and_then(|v| v.as_u64()).map(|n| n as usize) {
+                    if node < world_mats.len() {
+                        if let Some(cs) = cg.get("colliders").and_then(|v| v.as_array()) {
+                            for c in cs {
+                                let off = c.get("offset");
+                                let offset = Vec3::new(
+                                    off.and_then(|o| o.get("x")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                    off.and_then(|o| o.get("y")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                    off.and_then(|o| o.get("z")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                );
+                                let radius = c.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.05) as f32;
+                                let cid = colliders.len();
+                                colliders.push(SpringCollider {
+                                    node,
+                                    shape: SpringColliderShape::Sphere { offset, radius },
+                                });
+                                ids.push(cid);
+                            }
+                        }
+                    }
+                }
+                group_map.push(ids);
+            }
+        }
+        if let Some(bgs) = sec.get("boneGroups").and_then(|v| v.as_array()) {
+            for bg in bgs {
+                let hit_radius = bg.get("hitRadius").and_then(|v| v.as_f64()).unwrap_or(0.02) as f32;
+                let stiffness = bg.get("stiffiness").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                let gravity_power = bg.get("gravityPower").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let gdir = bg.get("gravityDir");
+                let gravity_dir = Vec3::new(
+                    gdir.and_then(|o| o.get("x")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    gdir.and_then(|o| o.get("y")).and_then(|v| v.as_f64()).unwrap_or(-1.0) as f32,
+                    gdir.and_then(|o| o.get("z")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                );
+                let drag_force = bg.get("dragForce").and_then(|v| v.as_f64()).unwrap_or(0.4) as f32;
+                let center_node = bg
+                    .get("center")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&n| n >= 0 && (n as usize) < world_mats.len())
+                    .map(|n| n as usize);
+                let center_inv = center_node
+                    .map(|c| world_mats[c].inverse())
+                    .unwrap_or(Mat4::IDENTITY);
+                let mut chain_colliders = Vec::new();
+                if let Some(cgs) = bg.get("colliderGroups").and_then(|v| v.as_array()) {
+                    for cg in cgs {
+                        if let Some(gi) = cg.as_u64().map(|x| x as usize) {
+                            if let Some(list) = group_map.get(gi) {
+                                chain_colliders.extend_from_slice(list);
+                            }
+                        }
+                    }
+                }
+                if let Some(bones) = bg.get("bones").and_then(|v| v.as_array()) {
+                    for b in bones {
+                        let Some(root) = b.as_u64().map(|n| n as usize) else {
+                            continue;
+                        };
+                        let mut joints = Vec::new();
+                        let mut stack = vec![root];
+                        while let Some(curr) = stack.pop() {
+                            if curr >= nodes.len() {
+                                continue;
+                            }
+                            if let Some(&child) = nodes[curr].children.first() {
+                                let tail_world = world_mats[child].transform_point3(Vec3::ZERO);
+                                if let Some(st) = build_spring_joint(
+                                    curr,
+                                    tail_world,
+                                    center_inv,
+                                    world_mats,
+                                    hit_radius,
+                                    stiffness,
+                                    gravity_power,
+                                    gravity_dir,
+                                    drag_force,
+                                ) {
+                                    joints.push(st);
+                                }
+                                for &c in &nodes[curr].children {
+                                    stack.push(c);
+                                }
+                            }
+                        }
+                        if !joints.is_empty() {
+                            chains.push(SpringChain {
+                                center_node,
+                                colliders: chain_colliders.clone(),
+                                joints,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (colliders, chains)
 }

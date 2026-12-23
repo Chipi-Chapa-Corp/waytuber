@@ -48,6 +48,7 @@ pub struct RenderContext {
     pub height: u32,
     pub background: ColorRgba,
     pub time_sec: f32,
+    pub dt: f32,
 }
 
 pub trait AvatarBackend: Send {
@@ -123,6 +124,7 @@ impl RenderEngine {
         height: u32,
         background: ColorRgba,
         time_sec: f32,
+        dt: f32,
         tracking: &TrackingFrame,
         pose: &PoseOverride,
     ) -> Result<&FrameBuffer> {
@@ -132,6 +134,7 @@ impl RenderEngine {
             height,
             background,
             time_sec,
+            dt,
         };
         if let Some(active) = &mut self.active {
             active.render(&ctx, tracking, pose, &mut self.frame)?;
@@ -168,10 +171,38 @@ mod tests {
         tracking.mouth_open = 0.85;
         tracking.head_yaw = 0.2;
         tracking.expressions.insert("happy".into(), 0.9);
+        tracking
+            .bone_rotations
+            .insert("leftUpperArm".into(), [0.0, 0.0, 0.25, 0.968]);
+        tracking
+            .bone_rotations
+            .insert("leftIndexProximal".into(), [0.0, 0.0, -0.35, 0.937]);
         let fb = engine
-            .render_frame(320, 240, ColorRgba::DEFAULT_STUDIO, 1.0, &tracking, &PoseOverride::default())
+            .render_frame(
+                320,
+                240,
+                ColorRgba::DEFAULT_STUDIO,
+                1.0,
+                1.0 / 30.0,
+                &tracking,
+                &PoseOverride::default(),
+            )
             .unwrap();
         let first = &fb.rgba[0..4];
         assert!(fb.rgba.chunks_exact(4).any(|p| p != first));
+
+        tracking.head_yaw = -0.35;
+        let fb2 = engine
+            .render_frame(
+                320,
+                240,
+                ColorRgba::DEFAULT_STUDIO,
+                1.033,
+                1.0 / 30.0,
+                &tracking,
+                &PoseOverride::default(),
+            )
+            .unwrap();
+        assert_ne!(fb2.rgba, vec![0; fb2.rgba.len()]);
     }
 }

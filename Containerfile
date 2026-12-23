@@ -34,7 +34,13 @@ RUN dnf -y install \
     && mkdir -p /usr/local/share/waytuber/models /usr/local/libexec \
     && curl -fsSL "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task" \
        -o /usr/local/share/waytuber/face_landmarker.task \
+    && curl -fsSL "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task" \
+       -o /usr/local/share/waytuber/pose_landmarker_lite.task \
+    && curl -fsSL "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task" \
+       -o /usr/local/share/waytuber/hand_landmarker.task \
     && dnf clean all
+
+ENV MPLCONFIGDIR=/tmp/matplotlib
 
 COPY --from=builder /src/target/release/waytuberd /usr/local/bin/waytuberd
 COPY --from=builder /src/target/release/waytuber /usr/local/bin/waytuber

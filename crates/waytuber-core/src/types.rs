@@ -177,24 +177,44 @@ impl Default for TrackingConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FaceTrackingSample {
     pub detected: bool,
+    #[serde(default)]
     pub head_yaw: f32,
+    #[serde(default)]
     pub head_pitch: f32,
+    #[serde(default)]
     pub head_roll: f32,
+    #[serde(default)]
     pub head_x: f32,
+    #[serde(default)]
     pub head_y: f32,
+    #[serde(default)]
     pub eye_gaze_x: f32,
+    #[serde(default)]
     pub eye_gaze_y: f32,
+    #[serde(default)]
     pub blink_left: f32,
+    #[serde(default)]
     pub blink_right: f32,
+    #[serde(default)]
     pub mouth_aa: f32,
+    #[serde(default)]
     pub mouth_ih: f32,
+    #[serde(default)]
     pub mouth_ou: f32,
+    #[serde(default)]
     pub mouth_ee: f32,
+    #[serde(default)]
     pub mouth_oh: f32,
+    #[serde(default)]
     pub happy: f32,
+    #[serde(default)]
     pub angry: f32,
+    #[serde(default)]
     pub sad: f32,
+    #[serde(default)]
     pub surprised: f32,
+    #[serde(default)]
+    pub bone_rotations: BTreeMap<String, [f32; 4]>,
 }
 
 impl Default for FaceTrackingSample {
@@ -219,6 +239,7 @@ impl Default for FaceTrackingSample {
             angry: 0.0,
             sad: 0.0,
             surprised: 0.0,
+            bone_rotations: BTreeMap::new(),
         }
     }
 }
@@ -245,6 +266,7 @@ pub struct TrackingFrame {
     pub breath: f32,
     pub body_sway: f32,
     pub expressions: BTreeMap<String, f32>,
+    pub bone_rotations: BTreeMap<String, [f32; 4]>,
 }
 
 impl Default for TrackingFrame {
@@ -270,6 +292,7 @@ impl Default for TrackingFrame {
             breath: 0.0,
             body_sway: 0.0,
             expressions: BTreeMap::new(),
+            bone_rotations: BTreeMap::new(),
         }
     }
 }

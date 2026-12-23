@@ -1,5 +1,6 @@
 use crate::idle::IdleAnimator;
 use crate::vmc::VmcSnapshot;
+use glam::Quat;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use waytuber_core::{FaceTrackingSample, TrackingConfig, TrackingFrame};
@@ -17,6 +18,7 @@ pub struct TrackingCombiner {
     idle: IdleAnimator,
     current: TrackingFrame,
     talk_hold_sec: f32,
+    bone_hold: BTreeMap<String, f32>,
 }
 
 impl TrackingCombiner {
@@ -25,6 +27,7 @@ impl TrackingCombiner {
             idle: IdleAnimator::new(),
             current: TrackingFrame::default(),
             talk_hold_sec: 0.0,
+            bone_hold: BTreeMap::new(),
         }
     }
 
@@ -89,6 +92,9 @@ impl TrackingCombiner {
             if f.surprised > 0.02 {
                 target.expressions.insert("surprised".into(), f.surprised);
             }
+            for (bone, &rot) in &f.bone_rotations {
+                target.bone_rotations.insert(bone.clone(), rot);
+            }
         }
 
         let vmc_fresh = cfg.vmc_enabled
@@ -100,6 +106,9 @@ impl TrackingCombiner {
             target.head_yaw = input.vmc.head_yaw;
             target.head_pitch = input.vmc.head_pitch;
             target.head_roll = input.vmc.head_roll;
+            for (bone, &rot) in &input.vmc.bone_rotations {
+                target.bone_rotations.insert(bone.clone(), rot);
+            }
 
             let b = &input.vmc.blendshapes;
             let blink = b.get("blink").copied().unwrap_or(0.0);
@@ -196,6 +205,42 @@ impl TrackingCombiner {
                 self.current.expressions.remove(&k);
             } else {
                 self.current.expressions.insert(k, next);
+            }
+        }
+
+        let mut bone_keys: Vec<String> = self.current.bone_rotations.keys().cloned().collect();
+        for k in target.bone_rotations.keys() {
+            if !self.current.bone_rotations.contains_key(k) {
+                bone_keys.push(k.clone());
+            }
+        }
+        for k in bone_keys {
+            if let Some(&t) = target.bone_rotations.get(&k) {
+                let raw = Quat::from_xyzw(t[0], t[1], t[2], t[3]);
+                let tgt = if raw.length_squared() > 1e-8 {
+                    raw.normalize()
+                } else {
+                    Quat::IDENTITY
+                };
+                let next = match self.current.bone_rotations.get(&k) {
+                    Some(prev) => {
+                        let cur = Quat::from_xyzw(prev[0], prev[1], prev[2], prev[3]);
+                        cur.slerp(tgt, alpha_pose)
+                    }
+                    None => tgt,
+                };
+                self.current
+                    .bone_rotations
+                    .insert(k.clone(), [next.x, next.y, next.z, next.w]);
+                self.bone_hold.insert(k, 0.25);
+            } else {
+                let remaining = self.bone_hold.get(&k).copied().unwrap_or(0.0) - dt;
+                if remaining <= 0.0 {
+                    self.bone_hold.remove(&k);
+                    self.current.bone_rotations.remove(&k);
+                } else {
+                    self.bone_hold.insert(k, remaining);
+                }
             }
         }
 

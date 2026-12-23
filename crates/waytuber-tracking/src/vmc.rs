@@ -13,6 +13,7 @@ pub struct VmcSnapshot {
     pub head_yaw: f32,
     pub head_pitch: f32,
     pub head_roll: f32,
+    pub bone_rotations: BTreeMap<String, [f32; 4]>,
     pub blendshapes: BTreeMap<String, f32>,
     pub last_packet: Option<Instant>,
     pub packets_received: u64,
@@ -68,21 +69,27 @@ impl VmcState {
             "/VMC/Ext/Bone/Pos" => {
                 if msg.args.len() >= 8 {
                     if let OscType::String(bone) = &msg.args[0] {
+                        let qx = osc_f32(&msg.args[4]);
+                        let qy = osc_f32(&msg.args[5]);
+                        let qz = osc_f32(&msg.args[6]);
+                        let qw = osc_f32(&msg.args[7]);
+                        let raw_q = Quat::from_xyzw(qx, qy, qz, qw);
+                        let q = if raw_q.length_squared() > 1e-8 {
+                            raw_q.normalize()
+                        } else {
+                            Quat::IDENTITY
+                        };
                         if bone.eq_ignore_ascii_case("Head") {
-                            let qx = osc_f32(&msg.args[4]);
-                            let qy = osc_f32(&msg.args[5]);
-                            let qz = osc_f32(&msg.args[6]);
-                            let qw = osc_f32(&msg.args[7]);
-                            let raw_q = Quat::from_xyzw(qx, qy, qz, qw);
-                            let q = if raw_q.length_squared() > 1e-8 {
-                                raw_q.normalize()
-                            } else {
-                                Quat::IDENTITY
-                            };
                             let (yaw, pitch, roll) = q.to_euler(EulerRot::YXZ);
                             guard.snapshot.head_yaw = yaw;
                             guard.snapshot.head_pitch = pitch;
                             guard.snapshot.head_roll = roll;
+                        } else {
+                            let camel = vmc_bone_to_vrm_name(bone);
+                            guard
+                                .snapshot
+                                .bone_rotations
+                                .insert(camel, [q.x, q.y, q.z, q.w]);
                         }
                     }
                 }
@@ -105,6 +112,14 @@ impl VmcState {
             }
             _ => {}
         }
+    }
+}
+
+fn vmc_bone_to_vrm_name(raw: &str) -> String {
+    let mut chars = raw.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_lowercase().to_string() + chars.as_str(),
+        None => String::new(),
     }
 }
 

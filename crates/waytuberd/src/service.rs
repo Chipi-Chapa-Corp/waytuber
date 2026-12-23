@@ -824,6 +824,7 @@ fn render_once(
         cam_cfg.height,
         cam_cfg.background,
         time_sec,
+        dt,
         tracking,
         &pose,
     )?;
