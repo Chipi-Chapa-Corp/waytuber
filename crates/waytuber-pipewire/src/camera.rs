@@ -284,8 +284,11 @@ fn run_camera_loop(
         })
         .register()?;
 
-    let format_pod = build_format_pod(config.width, config.height, config.fps);
-    let mut params = [Pod::from_bytes(&format_pod).expect("valid format pod")];
+    let format_pods = build_format_pods(config.width, config.height, config.fps);
+    let mut params: Vec<&Pod> = format_pods
+        .iter()
+        .map(|bytes| Pod::from_bytes(bytes).expect("valid format pod"))
+        .collect();
 
     stream.connect(
         spa::utils::Direction::Output,
@@ -361,51 +364,55 @@ fn run_camera_loop(
     Ok(())
 }
 
-fn build_format_pod(width: u32, height: u32, fps: u32) -> Vec<u8> {
-    let obj = spa::pod::object!(
-        spa::utils::SpaTypes::ObjectParamFormat,
-        spa::param::ParamType::EnumFormat,
-        spa::pod::property!(
-            spa::param::format::FormatProperties::MediaType,
-            Id,
-            spa::param::format::MediaType::Video
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::MediaSubtype,
-            Id,
-            spa::param::format::MediaSubtype::Raw
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            spa::param::video::VideoFormat::BGRA,
-            spa::param::video::VideoFormat::BGRA,
-            spa::param::video::VideoFormat::RGBA,
-            spa::param::video::VideoFormat::YUY2,
-            spa::param::video::VideoFormat::BGRx,
-            spa::param::video::VideoFormat::RGBx
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoSize,
-            Rectangle,
-            spa::utils::Rectangle { width, height }
-        ),
-        spa::pod::property!(
-            spa::param::format::FormatProperties::VideoFramerate,
-            Fraction,
-            spa::utils::Fraction {
-                num: fps.clamp(5, 120),
-                denom: 1
-            }
-        )
-    );
-
-    PodSerializer::serialize(Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
-        .expect("serializing video format pod")
-        .0
-        .into_inner()
+fn build_format_pods(width: u32, height: u32, fps: u32) -> Vec<Vec<u8>> {
+    let formats = [
+        spa::param::video::VideoFormat::YUY2,
+        spa::param::video::VideoFormat::BGRA,
+        spa::param::video::VideoFormat::RGBA,
+        spa::param::video::VideoFormat::BGRx,
+    ];
+    let clamped_fps = fps.clamp(5, 120);
+    formats
+        .into_iter()
+        .map(|fmt| {
+            let obj = spa::pod::object!(
+                spa::utils::SpaTypes::ObjectParamFormat,
+                spa::param::ParamType::EnumFormat,
+                spa::pod::property!(
+                    spa::param::format::FormatProperties::MediaType,
+                    Id,
+                    spa::param::format::MediaType::Video
+                ),
+                spa::pod::property!(
+                    spa::param::format::FormatProperties::MediaSubtype,
+                    Id,
+                    spa::param::format::MediaSubtype::Raw
+                ),
+                spa::pod::property!(
+                    spa::param::format::FormatProperties::VideoFormat,
+                    Id,
+                    fmt
+                ),
+                spa::pod::property!(
+                    spa::param::format::FormatProperties::VideoSize,
+                    Rectangle,
+                    spa::utils::Rectangle { width, height }
+                ),
+                spa::pod::property!(
+                    spa::param::format::FormatProperties::VideoFramerate,
+                    Fraction,
+                    spa::utils::Fraction {
+                        num: clamped_fps,
+                        denom: 1
+                    }
+                )
+            );
+            PodSerializer::serialize(Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
+                .expect("serializing video format pod")
+                .0
+                .into_inner()
+        })
+        .collect()
 }
 
 fn build_buffers_pod(size: i32, stride: i32) -> Vec<u8> {
