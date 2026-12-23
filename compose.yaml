@@ -1,0 +1,23 @@
+services:
+  waytuberd:
+    container_name: waytuberd
+    image: localhost/waytuber:latest
+    build:
+      context: .
+      dockerfile: Containerfile
+    network_mode: host
+    userns_mode: keep-id
+    security_opt:
+      - label=disable
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      XDG_RUNTIME_DIR: /run/user/${UID:-1000}
+      DBUS_SESSION_BUS_ADDRESS: unix:path=/run/user/${UID:-1000}/bus
+      PIPEWIRE_RUNTIME_DIR: /run/user/${UID:-1000}
+      HOME: ${HOME}
+    volumes:
+      - /run/user/${UID:-1000}/pipewire-0:/run/user/${UID:-1000}/pipewire-0
+      - /run/user/${UID:-1000}/bus:/run/user/${UID:-1000}/bus
+      - ${HOME}:${HOME}
+    restart: unless-stopped

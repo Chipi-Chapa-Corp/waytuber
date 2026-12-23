@@ -1,0 +1,1054 @@
+use anyhow::{Context, Result, anyhow};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, mpsc};
+use waytuber_core::{
+    AppPaths, CameraConfig, ColorRgba, DaemonEvent, DaemonStatus, ModelEntry, PortalCapabilities,
+    PoseOverride, TrackingConfig, TrackingStatus, WaytuberConfig, discover_models,
+    resolve_model_spec,
+};
+use waytuber_pipewire::{
+    FrameExchange, MicMeter, MicMonitorHandle, PortalCameraHandle, PortalCameraTelemetry,
+    VirtualCameraHandle,
+};
+use waytuber_portals::{
+    SHORTCUT_CYCLE_EXPRESSION, SHORTCUT_RESET_POSE, SHORTCUT_TOGGLE_CAMERA, SHORTCUT_TOGGLE_MIC,
+};
+use waytuber_render::RenderEngine;
+use waytuber_tracking::{ExternalTrackingInput, TrackingCombiner, VmcReceiver, VmcState};
+use zbus::fdo;
+use zbus::interface;
+use zbus::object_server::SignalEmitter;
+
+enum RenderCommand {
+    LoadModel {
+        entry: ModelEntry,
+        reply: std::sync::mpsc::Sender<Result<(ModelEntry, String)>>,
+    },
+    Snapshot {
+        path: PathBuf,
+        reply: std::sync::mpsc::Sender<Result<String>>,
+    },
+    SetAccent([u8; 3]),
+    Shutdown,
+}
+
+struct SharedRenderState {
+    camera_config: CameraConfig,
+    tracking_config: TrackingConfig,
+    pose: PoseOverride,
+    manual_expressions: BTreeMap<String, f32>,
+    camera_enabled: bool,
+    camera_streaming: bool,
+}
+
+struct RenderMetrics {
+    fps_bits: AtomicU32,
+    frames_rendered: AtomicU64,
+    talking: AtomicBool,
+}
+
+impl RenderMetrics {
+    fn new() -> Self {
+        Self {
+            fps_bits: AtomicU32::new(0.0f32.to_bits()),
+            frames_rendered: AtomicU64::new(0),
+            talking: AtomicBool::new(false),
+        }
+    }
+}
+
+struct DaemonInner {
+    paths: AppPaths,
+    config: WaytuberConfig,
+    active_model: ModelEntry,
+    active_expression: String,
+    expression_weights: BTreeMap<String, f32>,
+    renderer_backend: String,
+    portals: PortalCapabilities,
+    camera: Option<VirtualCameraHandle>,
+    mic: Option<MicMonitorHandle>,
+    vmc: Option<VmcReceiver>,
+    portal_cam: Option<PortalCameraHandle>,
+}
+
+pub struct DaemonController {
+    inner: Mutex<DaemonInner>,
+    render_state: Arc<StdMutex<SharedRenderState>>,
+    render_tx: std::sync::mpsc::Sender<RenderCommand>,
+    render_thread: StdMutex<Option<JoinHandle<()>>>,
+    exchange: Arc<FrameExchange>,
+    mic_meter: Arc<MicMeter>,
+    vmc_state: VmcState,
+    portal_cam_telemetry: Arc<PortalCameraTelemetry>,
+    metrics: Arc<RenderMetrics>,
+    event_tx: mpsc::UnboundedSender<DaemonEvent>,
+    shutdown_tx: mpsc::UnboundedSender<()>,
+}
+
+impl DaemonController {
+    pub async fn start(
+        paths: AppPaths,
+        config: WaytuberConfig,
+        event_tx: mpsc::UnboundedSender<DaemonEvent>,
+        shutdown_tx: mpsc::UnboundedSender<()>,
+    ) -> Result<Self> {
+        let portals = waytuber_portals::probe_capabilities().await;
+        tracing::info!(?portals, "probed XDG desktop portals");
+
+        let search_dirs = Self::build_search_dirs(&paths, &config);
+        let initial_entry = resolve_model_spec(&config.default_model, &search_dirs)
+            .or_else(|err| {
+                tracing::warn!("configured default_model unavailable ({err}); falling back to builtin://waytuber-chan");
+                resolve_model_spec("builtin://waytuber-chan", &search_dirs)
+            })?;
+
+        let exchange = Arc::new(FrameExchange::new(config.camera.width, config.camera.height));
+        let mic_meter = Arc::new(MicMeter::new());
+        let vmc_state = VmcState::new();
+        let portal_cam_telemetry = Arc::new(PortalCameraTelemetry::new());
+        let metrics = Arc::new(RenderMetrics::new());
+
+        let render_state = Arc::new(StdMutex::new(SharedRenderState {
+            camera_config: config.camera.clone(),
+            tracking_config: config.tracking.clone(),
+            pose: config.pose.clone(),
+            manual_expressions: BTreeMap::new(),
+            camera_enabled: config.camera.auto_start,
+            camera_streaming: false,
+        }));
+
+        let (render_tx, render_rx) = std::sync::mpsc::channel::<RenderCommand>();
+        let render_thread = spawn_render_thread(
+            config.camera.width,
+            config.camera.height,
+            render_state.clone(),
+            render_rx,
+            exchange.clone(),
+            mic_meter.clone(),
+            vmc_state.clone(),
+            portal_cam_telemetry.clone(),
+            metrics.clone(),
+        )?;
+
+        if let Some(hex) = &portals.accent_color {
+            if let Some(rgb) = waytuber_portals::parse_accent_rgb(hex) {
+                let _ = render_tx.send(RenderCommand::SetAccent(rgb));
+            }
+        }
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        render_tx
+            .send(RenderCommand::LoadModel {
+                entry: initial_entry.clone(),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("render thread exited during startup"))?;
+        let (active_model, renderer_backend) = reply_rx
+            .recv()
+            .context("waiting for initial model load")??;
+
+        let camera = if config.camera.auto_start {
+            match VirtualCameraHandle::start(config.camera.clone(), exchange.clone()) {
+                Ok(cam) => Some(cam),
+                Err(err) => {
+                    tracing::error!("could not start PipeWire virtual camera: {err:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mic = if config.tracking.mic_enabled {
+            match MicMonitorHandle::start(mic_meter.clone()) {
+                Ok(m) => Some(m),
+                Err(err) => {
+                    tracing::warn!("could not start PipeWire mic lip-sync monitor: {err:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let vmc = if config.tracking.vmc_enabled {
+            match VmcReceiver::spawn(config.tracking.vmc_port, vmc_state.clone()).await {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    tracing::warn!("could not bind VMC UDP port {}: {err:#}", config.tracking.vmc_port);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let controller = Self {
+            inner: Mutex::new(DaemonInner {
+                paths,
+                config,
+                active_model,
+                active_expression: "neutral".to_string(),
+                expression_weights: BTreeMap::new(),
+                renderer_backend,
+                portals,
+                camera,
+                mic,
+                vmc,
+                portal_cam: None,
+            }),
+            render_state,
+            render_tx,
+            render_thread: StdMutex::new(Some(render_thread)),
+            exchange,
+            mic_meter,
+            vmc_state,
+            portal_cam_telemetry,
+            metrics,
+            event_tx,
+            shutdown_tx,
+        };
+
+        Ok(controller)
+    }
+
+    fn build_search_dirs(paths: &AppPaths, config: &WaytuberConfig) -> Vec<PathBuf> {
+        let mut dirs = vec![paths.models_dir.clone()];
+        dirs.extend(config.extra_model_dirs.iter().cloned());
+        dirs
+    }
+
+    fn sync_render_flags(&self, inner: &DaemonInner) {
+        if let Ok(mut rs) = self.render_state.lock() {
+            rs.camera_config = inner.config.camera.clone();
+            rs.tracking_config = inner.config.tracking.clone();
+            rs.pose = inner.config.pose.clone();
+            rs.manual_expressions = inner.expression_weights.clone();
+            rs.camera_enabled = inner.camera.is_some();
+            rs.camera_streaming = inner.camera.as_ref().is_some_and(|c| c.is_streaming());
+        }
+    }
+
+    fn build_status_locked(&self, inner: &DaemonInner) -> DaemonStatus {
+        let camera_enabled = inner.camera.is_some();
+        let camera_streaming = inner.camera.as_ref().is_some_and(|c| c.is_streaming());
+        let pipewire_node_id = inner.camera.as_ref().and_then(|c| c.node_id());
+        let vmc_snap = self.vmc_state.snapshot();
+
+        self.sync_render_flags(inner);
+
+        DaemonStatus {
+            running: true,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            camera_enabled,
+            camera_streaming,
+            pipewire_node_id,
+            camera_config: inner.config.camera.clone(),
+            active_model: inner.active_model.clone(),
+            active_expression: inner.active_expression.clone(),
+            expression_weights: inner.expression_weights.clone(),
+            pose: inner.config.pose.clone(),
+            tracking: TrackingStatus {
+                config: inner.config.tracking.clone(),
+                mic_connected: self.mic_meter.is_connected(),
+                mic_level: self.mic_meter.rms(),
+                vmc_listening: self.vmc_state.is_listening(),
+                vmc_packets_received: vmc_snap.packets_received,
+                camera_portal_active: self.portal_cam_telemetry.is_active(),
+                talking: self.metrics.talking.load(Ordering::Relaxed),
+            },
+            portals: inner.portals.clone(),
+            renderer_backend: inner.renderer_backend.clone(),
+            actual_fps: f32::from_bits(self.metrics.fps_bits.load(Ordering::Relaxed)),
+            frames_rendered: self.metrics.frames_rendered.load(Ordering::Relaxed),
+            notifications_enabled: inner.config.notifications_enabled,
+        }
+    }
+
+    async fn maybe_notify(&self, enabled: bool, id: &str, title: &str, body: &str) {
+        if !enabled {
+            return;
+        }
+        let id = id.to_string();
+        let title = title.to_string();
+        let body = body.to_string();
+        tokio::spawn(async move {
+            if let Err(err) = waytuber_portals::send_notification(&id, &title, &body).await {
+                tracing::debug!("portal notification skipped: {err:#}");
+            }
+        });
+    }
+
+    pub async fn status(&self) -> DaemonStatus {
+        let mut inner = self.inner.lock().await;
+        let streaming = inner.camera.as_ref().is_some_and(|c| c.is_streaming());
+        if let Ok(mut rs) = self.render_state.lock() {
+            rs.camera_streaming = streaming;
+        }
+        if inner.portals.camera {
+            inner.portals.camera_present =
+                waytuber_portals::probe_capabilities().await.camera_present;
+        }
+        self.build_status_locked(&inner)
+    }
+
+    pub async fn list_models(&self) -> Vec<ModelEntry> {
+        let inner = self.inner.lock().await;
+        let dirs = Self::build_search_dirs(&inner.paths, &inner.config);
+        discover_models(&dirs)
+    }
+
+    pub async fn load_model(&self, spec: &str) -> Result<ModelEntry> {
+        let mut inner = self.inner.lock().await;
+        let dirs = Self::build_search_dirs(&inner.paths, &inner.config);
+        let entry = resolve_model_spec(spec, &dirs)?;
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.render_tx
+            .send(RenderCommand::LoadModel {
+                entry,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("render thread disconnected"))?;
+        let (loaded, backend_label) = tokio::task::spawn_blocking(move || reply_rx.recv())
+            .await
+            .context("joining model load")?
+            .context("receiving model load result")??;
+
+        inner.active_model = loaded.clone();
+        inner.renderer_backend = backend_label;
+        inner.config.default_model = loaded.source.clone();
+        let _ = inner.config.save(&inner.paths.config_file);
+        let notify = inner.config.notifications_enabled;
+        drop(inner);
+
+        let _ = self.event_tx.send(DaemonEvent::ModelChanged {
+            model: loaded.clone(),
+        });
+        self.maybe_notify(
+            notify,
+            "waytuber-model",
+            "Waytuber Model Loaded",
+            &format!("Active avatar: {} ({})", loaded.name, loaded.kind),
+        )
+        .await;
+        Ok(loaded)
+    }
+
+    pub async fn pick_model_via_portal(&self) -> Result<Option<ModelEntry>> {
+        let picked = waytuber_portals::pick_model_file().await?;
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let loaded = self.load_model(&path.to_string_lossy()).await?;
+        Ok(Some(loaded))
+    }
+
+    pub async fn set_camera_enabled(&self, enabled: bool) -> Result<DaemonStatus> {
+        let mut inner = self.inner.lock().await;
+        if enabled && inner.camera.is_none() {
+            let cam = VirtualCameraHandle::start(inner.config.camera.clone(), self.exchange.clone())?;
+            inner.camera = Some(cam);
+        } else if !enabled {
+            if let Some(cam) = inner.camera.take() {
+                cam.stop();
+            }
+        }
+        let status = self.build_status_locked(&inner);
+        let notify = inner.config.notifications_enabled;
+        drop(inner);
+
+        let _ = self.event_tx.send(DaemonEvent::CameraChanged {
+            enabled: status.camera_enabled,
+            streaming: status.camera_streaming,
+            pipewire_node_id: status.pipewire_node_id,
+        });
+        self.maybe_notify(
+            notify,
+            "waytuber-camera",
+            "Waytuber Virtual Camera",
+            if status.camera_enabled {
+                "Virtual camera enabled on PipeWire"
+            } else {
+                "Virtual camera disabled"
+            },
+        )
+        .await;
+        Ok(status)
+    }
+
+    pub async fn toggle_camera(&self) -> Result<DaemonStatus> {
+        let currently_enabled = {
+            let inner = self.inner.lock().await;
+            inner.camera.is_some()
+        };
+        self.set_camera_enabled(!currently_enabled).await
+    }
+
+    pub async fn configure_camera(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        background: &str,
+        lazy_render: bool,
+    ) -> Result<DaemonStatus> {
+        let bg = ColorRgba::from_str(background)?;
+        let mut inner = self.inner.lock().await;
+        let needs_restart = inner.camera.is_some()
+            && (inner.config.camera.width != width
+                || inner.config.camera.height != height
+                || inner.config.camera.fps != fps);
+
+        inner.config.camera.width = width.clamp(160, 3840);
+        inner.config.camera.height = height.clamp(120, 2160);
+        inner.config.camera.fps = fps.clamp(5, 120);
+        inner.config.camera.background = bg;
+        inner.config.camera.lazy_render = lazy_render;
+        let _ = inner.config.save(&inner.paths.config_file);
+
+        if needs_restart {
+            if let Some(cam) = inner.camera.take() {
+                cam.stop();
+            }
+            inner.camera = Some(VirtualCameraHandle::start(
+                inner.config.camera.clone(),
+                self.exchange.clone(),
+            )?);
+        }
+
+        let status = self.build_status_locked(&inner);
+        let _ = self.event_tx.send(DaemonEvent::CameraChanged {
+            enabled: status.camera_enabled,
+            streaming: status.camera_streaming,
+            pipewire_node_id: status.pipewire_node_id,
+        });
+        Ok(status)
+    }
+
+    pub async fn set_expression(
+        &self,
+        name: &str,
+        weight: f32,
+        exclusive: bool,
+    ) -> Result<DaemonStatus> {
+        let mut inner = self.inner.lock().await;
+        let norm = name.trim().to_ascii_lowercase();
+        let w = weight.clamp(0.0, 1.0);
+        if norm == "neutral" || norm == "reset" {
+            inner.expression_weights.clear();
+            inner.active_expression = "neutral".to_string();
+        } else {
+            if exclusive {
+                inner.expression_weights.clear();
+            }
+            if w <= 0.001 {
+                inner.expression_weights.remove(&norm);
+                inner.active_expression = inner
+                    .expression_weights
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(k, _)| k.clone())
+                    .unwrap_or_else(|| "neutral".to_string());
+            } else {
+                inner.expression_weights.insert(norm.clone(), w);
+                inner.active_expression = norm;
+            }
+        }
+        let status = self.build_status_locked(&inner);
+        let _ = self.event_tx.send(DaemonEvent::ExpressionChanged {
+            active: status.active_expression.clone(),
+            weights: status.expression_weights.clone(),
+        });
+        Ok(status)
+    }
+
+    pub async fn cycle_expression(&self) -> Result<DaemonStatus> {
+        let next = {
+            let inner = self.inner.lock().await;
+            let list = &inner.active_model.expressions;
+            if list.is_empty() {
+                "neutral".to_string()
+            } else {
+                let idx = list
+                    .iter()
+                    .position(|e| e == &inner.active_expression)
+                    .map(|i| (i + 1) % list.len())
+                    .unwrap_or(0);
+                list[idx].clone()
+            }
+        };
+        self.set_expression(&next, 1.0, true).await
+    }
+
+    pub async fn set_pose(&self, pose: PoseOverride) -> Result<DaemonStatus> {
+        let mut inner = self.inner.lock().await;
+        inner.config.pose = pose.clone();
+        let _ = inner.config.save(&inner.paths.config_file);
+        let status = self.build_status_locked(&inner);
+        let _ = self.event_tx.send(DaemonEvent::PoseChanged { pose });
+        Ok(status)
+    }
+
+    pub async fn configure_tracking(&self, cfg: TrackingConfig) -> Result<DaemonStatus> {
+        let mut inner = self.inner.lock().await;
+
+        if cfg.mic_enabled && inner.mic.is_none() {
+            inner.mic = Some(MicMonitorHandle::start(self.mic_meter.clone())?);
+        } else if !cfg.mic_enabled {
+            if let Some(m) = inner.mic.take() {
+                m.stop();
+            }
+        }
+
+        let vmc_port_changed = inner.vmc.as_ref().is_some_and(|v| v.port() != cfg.vmc_port);
+        if (!cfg.vmc_enabled || vmc_port_changed) && inner.vmc.is_some() {
+            if let Some(v) = inner.vmc.take() {
+                v.stop();
+            }
+        }
+        if cfg.vmc_enabled && inner.vmc.is_none() {
+            inner.vmc = Some(VmcReceiver::spawn(cfg.vmc_port, self.vmc_state.clone()).await?);
+        }
+
+        if cfg.camera_portal_enabled && inner.portal_cam.is_none() {
+            let fd = waytuber_portals::open_camera_pipewire_fd().await?;
+            inner.portal_cam = Some(PortalCameraHandle::start_from_portal_fd(
+                fd,
+                self.portal_cam_telemetry.clone(),
+            )?);
+        } else if !cfg.camera_portal_enabled {
+            if let Some(pc) = inner.portal_cam.take() {
+                pc.stop();
+            }
+        }
+
+        inner.config.tracking = cfg;
+        let _ = inner.config.save(&inner.paths.config_file);
+        let status = self.build_status_locked(&inner);
+        let _ = self.event_tx.send(DaemonEvent::TrackingChanged {
+            tracking: status.tracking.clone(),
+        });
+        Ok(status)
+    }
+
+    pub async fn set_notifications_enabled(&self, enabled: bool) -> bool {
+        let mut inner = self.inner.lock().await;
+        inner.config.notifications_enabled = enabled;
+        let _ = inner.config.save(&inner.paths.config_file);
+        enabled
+    }
+
+    pub async fn snapshot(&self, path: PathBuf) -> Result<String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.render_tx
+            .send(RenderCommand::Snapshot {
+                path,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("render thread disconnected"))?;
+        let saved = tokio::task::spawn_blocking(move || reply_rx.recv())
+            .await
+            .context("joining snapshot")?
+            .context("receiving snapshot result")??;
+        Ok(saved)
+    }
+
+    pub async fn bind_global_shortcuts(self: &Arc<Self>) -> Result<Vec<String>> {
+        let (sc_tx, mut sc_rx) = mpsc::unbounded_channel::<String>();
+        let bound = waytuber_portals::spawn_global_shortcuts(sc_tx).await?;
+        {
+            let mut inner = self.inner.lock().await;
+            inner.portals.bound_shortcuts = bound.clone();
+        }
+        let ctrl = self.clone();
+        tokio::spawn(async move {
+            while let Some(id) = sc_rx.recv().await {
+                let _ = ctrl.event_tx.send(DaemonEvent::ShortcutTriggered {
+                    shortcut_id: id.clone(),
+                });
+                let res = match id.as_str() {
+                    SHORTCUT_TOGGLE_CAMERA => ctrl.toggle_camera().await.map(|_| ()),
+                    SHORTCUT_CYCLE_EXPRESSION => ctrl.cycle_expression().await.map(|_| ()),
+                    SHORTCUT_RESET_POSE => ctrl.set_pose(PoseOverride::default()).await.map(|_| ()),
+                    SHORTCUT_TOGGLE_MIC => {
+                        let mut cfg = ctrl.inner.lock().await.config.tracking.clone();
+                        cfg.mic_enabled = !cfg.mic_enabled;
+                        ctrl.configure_tracking(cfg).await.map(|_| ())
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(err) = res {
+                    tracing::warn!(shortcut = %id, "shortcut action failed: {err:#}");
+                }
+            }
+        });
+        Ok(bound)
+    }
+
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(());
+    }
+
+    pub async fn shutdown(&self) {
+        let mut inner = self.inner.lock().await;
+        if let Some(cam) = inner.camera.take() {
+            cam.stop();
+        }
+        if let Some(mic) = inner.mic.take() {
+            mic.stop();
+        }
+        if let Some(vmc) = inner.vmc.take() {
+            vmc.stop();
+        }
+        if let Some(pc) = inner.portal_cam.take() {
+            pc.stop();
+        }
+        drop(inner);
+
+        let _ = self.render_tx.send(RenderCommand::Shutdown);
+        if let Ok(mut guard) = self.render_thread.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_render_thread(
+    init_w: u32,
+    init_h: u32,
+    shared: Arc<StdMutex<SharedRenderState>>,
+    rx: std::sync::mpsc::Receiver<RenderCommand>,
+    exchange: Arc<FrameExchange>,
+    mic_meter: Arc<MicMeter>,
+    vmc_state: VmcState,
+    portal_telemetry: Arc<PortalCameraTelemetry>,
+    metrics: Arc<RenderMetrics>,
+) -> Result<JoinHandle<()>> {
+    let handle = thread::Builder::new()
+        .name("waytuber-render".to_string())
+        .spawn(move || {
+            let mut engine = RenderEngine::new(init_w, init_h);
+            let mut combiner = TrackingCombiner::new();
+            let start = Instant::now();
+            let mut last_tick = Instant::now();
+            let mut fps_window_start = Instant::now();
+            let mut fps_window_frames = 0u32;
+            let mut rendered_initial = false;
+
+            loop {
+                while let Ok(cmd) = rx.try_recv() {
+                    match cmd {
+                        RenderCommand::LoadModel { entry, reply } => {
+                            let res = engine
+                                .load_model(&entry)
+                                .map(|info| (info, engine.backend_label()));
+                            rendered_initial = false;
+                            let _ = reply.send(res);
+                        }
+                        RenderCommand::Snapshot { path, reply } => {
+                            let res = render_once(
+                                &mut engine,
+                                &mut combiner,
+                                &shared,
+                                &exchange,
+                                &mic_meter,
+                                &vmc_state,
+                                &portal_telemetry,
+                                &metrics,
+                                start.elapsed().as_secs_f32(),
+                                1.0 / 30.0,
+                            )
+                            .and_then(|_| {
+                                engine.last_frame().save_png(&path)?;
+                                Ok(path.to_string_lossy().into_owned())
+                            });
+                            let _ = reply.send(res);
+                        }
+                        RenderCommand::SetAccent(rgb) => {
+                            engine.set_accent_rgb(rgb);
+                        }
+                        RenderCommand::Shutdown => return,
+                    }
+                }
+
+                let (should_render, fps) = {
+                    let guard = shared.lock().expect("render state lock");
+                    let active = guard.camera_enabled
+                        && (guard.camera_streaming || !guard.camera_config.lazy_render);
+                    (active || !rendered_initial, guard.camera_config.fps.clamp(5, 120))
+                };
+
+                if !should_render {
+                    metrics.fps_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                    match rx.recv_timeout(Duration::from_millis(30)) {
+                        Ok(cmd) => match cmd {
+                            RenderCommand::LoadModel { entry, reply } => {
+                                let res = engine
+                                    .load_model(&entry)
+                                    .map(|info| (info, engine.backend_label()));
+                                rendered_initial = false;
+                                let _ = reply.send(res);
+                            }
+                            RenderCommand::Snapshot { path, reply } => {
+                                let res = render_once(
+                                    &mut engine,
+                                    &mut combiner,
+                                    &shared,
+                                    &exchange,
+                                    &mic_meter,
+                                    &vmc_state,
+                                    &portal_telemetry,
+                                    &metrics,
+                                    start.elapsed().as_secs_f32(),
+                                    1.0 / 30.0,
+                                )
+                                .and_then(|_| {
+                                    engine.last_frame().save_png(&path)?;
+                                    Ok(path.to_string_lossy().into_owned())
+                                });
+                                let _ = reply.send(res);
+                            }
+                            RenderCommand::SetAccent(rgb) => engine.set_accent_rgb(rgb),
+                            RenderCommand::Shutdown => return,
+                        },
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                    continue;
+                }
+
+                let frame_start = Instant::now();
+                let dt = frame_start
+                    .duration_since(last_tick)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.1);
+                last_tick = frame_start;
+
+                if let Err(err) = render_once(
+                    &mut engine,
+                    &mut combiner,
+                    &shared,
+                    &exchange,
+                    &mic_meter,
+                    &vmc_state,
+                    &portal_telemetry,
+                    &metrics,
+                    start.elapsed().as_secs_f32(),
+                    dt,
+                ) {
+                    tracing::error!("frame render error: {err:#}");
+                } else {
+                    rendered_initial = true;
+                    fps_window_frames += 1;
+                    metrics.frames_rendered.fetch_add(1, Ordering::Relaxed);
+                }
+
+                let window_elapsed = fps_window_start.elapsed().as_secs_f32();
+                if window_elapsed >= 1.0 {
+                    let fps_val = fps_window_frames as f32 / window_elapsed;
+                    metrics
+                        .fps_bits
+                        .store(fps_val.to_bits(), Ordering::Relaxed);
+                    fps_window_frames = 0;
+                    fps_window_start = Instant::now();
+                }
+
+                let target_frame_dur = Duration::from_nanos(1_000_000_000u64 / fps as u64);
+                let elapsed = frame_start.elapsed();
+                if elapsed < target_frame_dur {
+                    thread::sleep(target_frame_dur - elapsed);
+                }
+            }
+        })?;
+    Ok(handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_once(
+    engine: &mut RenderEngine,
+    combiner: &mut TrackingCombiner,
+    shared: &Arc<StdMutex<SharedRenderState>>,
+    exchange: &Arc<FrameExchange>,
+    mic_meter: &Arc<MicMeter>,
+    vmc_state: &VmcState,
+    portal_telemetry: &Arc<PortalCameraTelemetry>,
+    metrics: &Arc<RenderMetrics>,
+    time_sec: f32,
+    dt: f32,
+) -> Result<()> {
+    let (cam_cfg, track_cfg, pose, manual_expressions) = {
+        let guard = shared.lock().expect("render state lock");
+        (
+            guard.camera_config.clone(),
+            guard.tracking_config.clone(),
+            guard.pose.clone(),
+            guard.manual_expressions.clone(),
+        )
+    };
+
+    let ext = ExternalTrackingInput {
+        mic_rms: mic_meter.rms(),
+        mic_zcr: mic_meter.zcr(),
+        portal_yaw: portal_telemetry.yaw_hint(),
+        portal_pitch: portal_telemetry.pitch_hint(),
+        portal_active: portal_telemetry.is_active(),
+        vmc: vmc_state.snapshot(),
+        manual_expressions,
+    };
+
+    let tracking = combiner.update(dt, &track_cfg, pose.frozen, &ext);
+    metrics.talking.store(tracking.talking, Ordering::Relaxed);
+
+    let fb = engine.render_frame(
+        cam_cfg.width,
+        cam_cfg.height,
+        cam_cfg.background,
+        time_sec,
+        tracking,
+        &pose,
+    )?;
+    exchange.update_rgba(fb.width, fb.height, &fb.rgba);
+    Ok(())
+}
+
+pub struct WaytuberDbus {
+    controller: Arc<DaemonController>,
+}
+
+impl WaytuberDbus {
+    pub fn new(controller: Arc<DaemonController>) -> Self {
+        Self { controller }
+    }
+}
+
+fn to_fdo_err(err: anyhow::Error) -> fdo::Error {
+    fdo::Error::Failed(format!("{err:#}"))
+}
+
+#[interface(name = "io.github.waytuber.Daemon")]
+impl WaytuberDbus {
+    async fn get_status(&self) -> fdo::Result<String> {
+        let st = self.controller.status().await;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn list_models(&self) -> fdo::Result<String> {
+        let models = self.controller.list_models().await;
+        serde_json::to_string(&models).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn load_model(&self, spec: &str) -> fdo::Result<String> {
+        let model = self.controller.load_model(spec).await.map_err(to_fdo_err)?;
+        serde_json::to_string(&model).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn pick_model(&self) -> fdo::Result<String> {
+        let picked = self
+            .controller
+            .pick_model_via_portal()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&picked).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn set_camera_enabled(&self, enabled: bool) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .set_camera_enabled(enabled)
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn toggle_camera(&self) -> fdo::Result<String> {
+        let st = self.controller.toggle_camera().await.map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn configure_camera(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        background: &str,
+        lazy_render: bool,
+    ) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .configure_camera(width, height, fps, background, lazy_render)
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn set_expression(
+        &self,
+        name: &str,
+        weight: f64,
+        exclusive: bool,
+    ) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .set_expression(name, weight as f32, exclusive)
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn cycle_expression(&self) -> fdo::Result<String> {
+        let st = self.controller.cycle_expression().await.map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn set_pose(
+        &self,
+        yaw_deg: f64,
+        pitch_deg: f64,
+        roll_deg: f64,
+        zoom: f64,
+        offset_x: f64,
+        offset_y: f64,
+        look_x: f64,
+        look_y: f64,
+        frozen: bool,
+    ) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .set_pose(PoseOverride {
+                yaw_deg: yaw_deg as f32,
+                pitch_deg: pitch_deg as f32,
+                roll_deg: roll_deg as f32,
+                zoom: zoom as f32,
+                offset_x: offset_x as f32,
+                offset_y: offset_y as f32,
+                look_x: look_x as f32,
+                look_y: look_y as f32,
+                frozen,
+            })
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn reset_pose(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .set_pose(PoseOverride::default())
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn configure_tracking(
+        &self,
+        mic_enabled: bool,
+        mic_threshold: f64,
+        mic_gain: f64,
+        vmc_enabled: bool,
+        vmc_port: u16,
+        camera_portal_enabled: bool,
+        idle_enabled: bool,
+    ) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .configure_tracking(TrackingConfig {
+                mic_enabled,
+                mic_threshold: mic_threshold as f32,
+                mic_gain: mic_gain as f32,
+                vmc_enabled,
+                vmc_port,
+                camera_portal_enabled,
+                idle_enabled,
+            })
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn set_notifications_enabled(&self, enabled: bool) -> bool {
+        self.controller.set_notifications_enabled(enabled).await
+    }
+
+    async fn snapshot(&self, path: &str) -> fdo::Result<String> {
+        self.controller
+            .snapshot(PathBuf::from(path))
+            .await
+            .map_err(to_fdo_err)
+    }
+
+    async fn bind_global_shortcuts(&self) -> fdo::Result<String> {
+        let bound = self
+            .controller
+            .bind_global_shortcuts()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&bound).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn request_background(&self, autostart: bool) -> fdo::Result<bool> {
+        waytuber_portals::request_background(autostart)
+            .await
+            .map_err(to_fdo_err)
+    }
+
+    async fn shutdown(&self) {
+        self.controller.request_shutdown();
+    }
+
+    #[zbus(property)]
+    async fn camera_enabled(&self) -> bool {
+        self.controller.inner.lock().await.camera.is_some()
+    }
+
+    #[zbus(property)]
+    async fn camera_streaming(&self) -> bool {
+        self.controller
+            .inner
+            .lock()
+            .await
+            .camera
+            .as_ref()
+            .is_some_and(|c| c.is_streaming())
+    }
+
+    #[zbus(property)]
+    async fn active_model_id(&self) -> String {
+        self.controller.inner.lock().await.active_model.id.clone()
+    }
+
+    #[zbus(property)]
+    async fn active_model_name(&self) -> String {
+        self.controller.inner.lock().await.active_model.name.clone()
+    }
+
+    #[zbus(property)]
+    async fn active_expression(&self) -> String {
+        self.controller.inner.lock().await.active_expression.clone()
+    }
+
+    #[zbus(property)]
+    async fn pipewire_node_id(&self) -> u32 {
+        self.controller
+            .inner
+            .lock()
+            .await
+            .camera
+            .as_ref()
+            .and_then(|c| c.node_id())
+            .unwrap_or(0)
+    }
+
+    #[zbus(signal)]
+    pub async fn event(emitter: &SignalEmitter<'_>, event_json: &str) -> zbus::Result<()>;
+}

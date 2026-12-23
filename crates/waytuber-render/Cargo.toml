@@ -1,0 +1,17 @@
+[package]
+name = "waytuber-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+gltf.workspace = true
+image.workspace = true
+pollster.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+waytuber-core.workspace = true
+wgpu.workspace = true

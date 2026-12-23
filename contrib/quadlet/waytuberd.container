@@ -1,0 +1,25 @@
+[Unit]
+Description=Waytuber Wayland-first VTuber virtual camera daemon (Silverblue rootless Podman)
+After=graphical-session.target pipewire.service wireplumber.service xdg-desktop-portal.service
+
+[Container]
+ContainerName=waytuberd
+Image=localhost/waytuber:latest
+Exec=/usr/local/bin/waytuberd
+Network=host
+UserNS=keep-id
+SecurityLabelDisable=true
+AddDevice=/dev/dri:/dev/dri
+Environment=XDG_RUNTIME_DIR=%t
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+Environment=PIPEWIRE_RUNTIME_DIR=%t
+Volume=%t/pipewire-0:%t/pipewire-0
+Volume=%t/bus:%t/bus
+Volume=%h:%h
+
+[Service]
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

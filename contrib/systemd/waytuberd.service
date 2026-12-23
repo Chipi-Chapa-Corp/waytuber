@@ -1,0 +1,13 @@
+[Unit]
+Description=Waytuber Wayland-first VTuber virtual camera daemon
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service xdg-desktop-portal.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/waytuberd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
