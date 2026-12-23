@@ -110,13 +110,13 @@ fn run_capture_loop(
     let context = pw::context::ContextBox::new(mainloop.loop_(), None)?;
     let core = context.connect_fd(fd, None)?;
 
-    let target_node_id = Rc::new(Cell::new(None::<u32>));
-    let target_cb = target_node_id.clone();
+    let target_serial = Rc::new(std::cell::RefCell::new(None::<String>));
+    let target_cb = target_serial.clone();
     let registry = core.get_registry()?;
     let _reg_listener = registry
         .add_listener_local()
         .global(move |global| {
-            if target_cb.get().is_some() {
+            if target_cb.borrow().is_some() {
                 return;
             }
             if global.type_ != pw::types::ObjectType::Node {
@@ -129,12 +129,17 @@ fn run_capture_loop(
             let is_self = props.get("node.name") == Some("waytuber-camera")
                 || props.get("device.api") == Some("waytuber");
             if is_video_source && !is_self {
+                let target = props
+                    .get("object.serial")
+                    .or_else(|| props.get("node.name"))
+                    .map(String::from);
                 tracing::info!(
                     node_id = global.id,
+                    target = ?target,
                     name = props.get("node.description").unwrap_or("unknown"),
                     "selected physical camera via Camera portal"
                 );
-                target_cb.set(Some(global.id));
+                *target_cb.borrow_mut() = target;
             }
         })
         .register();
@@ -156,13 +161,16 @@ fn run_capture_loop(
             .iterate(pw::loop_::Timeout::Finite(std::time::Duration::from_millis(20)));
     }
 
-    let props = pw::properties::properties! {
+    let mut props = pw::properties::properties! {
         *pw::keys::MEDIA_TYPE => "Video",
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Camera",
         *pw::keys::NODE_NAME => "waytuber-portal-tracker",
         *pw::keys::APP_NAME => "Waytuber",
     };
+    if let Some(target) = target_serial.borrow().as_deref() {
+        props.insert("target.object", target);
+    }
 
     let stream = pw::stream::StreamBox::new(&core, "waytuber-portal-tracker", props)?;
     let width_cell = Rc::new(Cell::new(320u32));
@@ -177,11 +185,12 @@ fn run_capture_loop(
     let _listener = stream
         .add_local_listener_with_user_data(())
         .state_changed(move |_, _, _, new| {
+            tracing::info!(state = ?new, "Portal camera tracker stream state changed");
             tele_state
                 .active
                 .store(matches!(new, pw::stream::StreamState::Streaming), Ordering::Relaxed);
         })
-        .param_changed(move |_, _, id, param| {
+        .param_changed(move |stream, _, id, param| {
             if id != spa::param::ParamType::Format.as_raw() {
                 return;
             }
@@ -193,7 +202,17 @@ fn run_capture_loop(
                         width_cb.set(s.width);
                         height_cb.set(s.height);
                     }
-                    yuy2_cb.set(info.format() == spa::param::video::VideoFormat::YUY2);
+                    let is_yuy2 = info.format() == spa::param::video::VideoFormat::YUY2;
+                    yuy2_cb.set(is_yuy2);
+                    tracing::info!(
+                        width = s.width,
+                        height = s.height,
+                        format = ?info.format(),
+                        "Portal camera tracker format negotiated"
+                    );
+                    let buf_pod = build_capture_buffers_pod();
+                    let mut params = [Pod::from_bytes(&buf_pod).expect("valid capture buffers pod")];
+                    let _ = stream.update_params(&mut params);
                 }
             }
         })
@@ -305,6 +324,15 @@ fn run_capture_loop(
                 width: 1280,
                 height: 720
             }
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::VideoFramerate,
+            Choice,
+            Range,
+            Fraction,
+            spa::utils::Fraction { num: 30, denom: 1 },
+            spa::utils::Fraction { num: 1, denom: 1 },
+            spa::utils::Fraction { num: 60, denom: 1 }
         )
     );
     let pod_bytes = PodSerializer::serialize(Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
@@ -315,7 +343,7 @@ fn run_capture_loop(
 
     stream.connect(
         spa::utils::Direction::Input,
-        target_node_id.get(),
+        None,
         pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
         &mut params,
     )?;
@@ -331,4 +359,37 @@ fn run_capture_loop(
 
     mainloop.run();
     Ok(())
+}
+
+fn build_capture_buffers_pod() -> Vec<u8> {
+    let data_types = (1 << spa::buffer::DataType::MemPtr.as_raw())
+        | (1 << spa::buffer::DataType::MemFd.as_raw())
+        | (1 << spa::buffer::DataType::DmaBuf.as_raw());
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
+        id: spa::param::ParamType::Buffers.as_raw(),
+        properties: vec![
+            spa::pod::Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_buffers,
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Range {
+                        default: 4,
+                        min: 2,
+                        max: 8,
+                    },
+                ))),
+            },
+            spa::pod::Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_dataType,
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Int(data_types),
+            },
+        ],
+    };
+    PodSerializer::serialize(Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
+        .expect("serializing capture buffers pod")
+        .0
+        .into_inner()
 }

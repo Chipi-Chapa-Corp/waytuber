@@ -189,6 +189,27 @@ impl DaemonController {
             None
         };
 
+        let portal_cam = if config.tracking.camera_portal_enabled {
+            match waytuber_portals::open_camera_pipewire_fd().await {
+                Ok(fd) => match PortalCameraHandle::start_from_portal_fd(
+                    fd,
+                    portal_cam_telemetry.clone(),
+                ) {
+                    Ok(h) => Some(h),
+                    Err(err) => {
+                        tracing::warn!("could not start portal camera tracker: {err:#}");
+                        None
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!("could not open Camera portal on startup: {err:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let controller = Self {
             inner: Mutex::new(DaemonInner {
                 paths,
@@ -201,7 +222,7 @@ impl DaemonController {
                 camera,
                 mic,
                 vmc,
-                portal_cam: None,
+                portal_cam,
             }),
             render_state,
             render_tx,
