@@ -1219,7 +1219,9 @@ impl VrmAvatar {
         if self.spring_chains.is_empty() {
             return;
         }
-        let step_dt = dt.clamp(0.001, 0.05);
+        let total_dt = dt.clamp(0.001, 0.05);
+        let substeps: usize = 4;
+        let sub_dt = total_dt / substeps as f32;
 
         let collider_world: Vec<(Vec3, Option<Vec3>, f32)> = self
             .spring_colliders
@@ -1243,112 +1245,132 @@ impl VrmAvatar {
             })
             .collect();
 
-        for chain_idx in 0..self.spring_chains.len() {
-            let center_mat = self.spring_chains[chain_idx]
-                .center_node
-                .map(|c| self.world_mats[c])
-                .unwrap_or(Mat4::IDENTITY);
-            let center_inv = center_mat.inverse();
-            let collider_ids = self.spring_chains[chain_idx].colliders.clone();
-            let joint_count = self.spring_chains[chain_idx].joints.len();
+        for _ in 0..substeps {
+            for chain_idx in 0..self.spring_chains.len() {
+                let center_mat = self.spring_chains[chain_idx]
+                    .center_node
+                    .map(|c| self.world_mats[c])
+                    .unwrap_or(Mat4::IDENTITY);
+                let center_inv = center_mat.inverse();
+                let collider_ids = self.spring_chains[chain_idx].colliders.clone();
+                let joint_count = self.spring_chains[chain_idx].joints.len();
 
-            for j_idx in 0..joint_count {
-                let (
-                    node,
-                    hit_radius,
-                    stiffness,
-                    gravity_power,
-                    gravity_dir,
-                    drag_force,
-                    bone_axis,
-                    bone_length,
-                    curr_center,
-                    prev_center,
-                ) = {
-                    let j = &self.spring_chains[chain_idx].joints[j_idx];
-                    (
-                        j.node,
-                        j.hit_radius,
-                        j.stiffness,
-                        j.gravity_power,
-                        j.gravity_dir,
-                        j.drag_force,
-                        j.bone_axis,
-                        j.bone_length,
-                        j.current_tail,
-                        j.prev_tail,
-                    )
-                };
+                for j_idx in 0..joint_count {
+                    let (
+                        node,
+                        hit_radius,
+                        stiffness,
+                        gravity_power,
+                        gravity_dir,
+                        drag_force,
+                        bone_axis,
+                        bone_length,
+                        curr_center,
+                        prev_center,
+                    ) = {
+                        let j = &self.spring_chains[chain_idx].joints[j_idx];
+                        (
+                            j.node,
+                            j.hit_radius,
+                            j.stiffness,
+                            j.gravity_power,
+                            j.gravity_dir,
+                            j.drag_force,
+                            j.bone_axis,
+                            j.bone_length,
+                            j.current_tail,
+                            j.prev_tail,
+                        )
+                    };
 
-                let head_pos = self.world_mats[node].transform_point3(Vec3::ZERO);
-                let parent_rot = self.nodes[node]
-                    .parent
-                    .map(|p| extract_mat_rotation(self.world_mats[p]))
-                    .unwrap_or(Quat::IDENTITY);
-                let initial_world_rot = (parent_rot * self.nodes[node].rotation).normalize();
-                let rest_dir = (initial_world_rot * bone_axis).normalize_or_zero();
-                if rest_dir.length_squared() < 1e-6 {
-                    continue;
-                }
+                    let head_pos = self.world_mats[node].transform_point3(Vec3::ZERO);
+                    let parent_rot = self.nodes[node]
+                        .parent
+                        .map(|p| extract_mat_rotation(self.world_mats[p]))
+                        .unwrap_or(Quat::IDENTITY);
+                    let initial_world_rot = (parent_rot * self.nodes[node].rotation).normalize();
+                    let rest_dir = (initial_world_rot * bone_axis).normalize_or_zero();
+                    if rest_dir.length_squared() < 1e-6 {
+                        continue;
+                    }
 
-                let curr_w = center_mat.transform_point3(curr_center);
-                let prev_w = center_mat.transform_point3(prev_center);
+                    let curr_w = center_mat.transform_point3(curr_center);
+                    let prev_w = center_mat.transform_point3(prev_center);
 
-                let inertia = (curr_w - prev_w) * (1.0 - drag_force.clamp(0.0, 1.0));
-                let stiffness_force = rest_dir * (stiffness * step_dt);
-                let external_force = gravity_dir * (gravity_power * step_dt);
+                    let effective_drag = drag_force.clamp(0.08, 0.72);
+                    let damping = (1.0 - effective_drag).powf(sub_dt * 60.0);
+                    let inertia = (curr_w - prev_w) * damping;
+                    let scaled_stiffness = stiffness.min(3.0) * (bone_length.clamp(0.025, 0.12) * 8.0);
+                    let stiffness_force = rest_dir * (scaled_stiffness * sub_dt);
+                    let eff_gravity = if gravity_power > 0.001 {
+                        gravity_dir * gravity_power
+                    } else {
+                        Vec3::new(0.0, -0.08, 0.0)
+                    };
+                    let external_force = eff_gravity * (bone_length * sub_dt * 4.0);
 
-                let mut next_tail = curr_w + inertia + stiffness_force + external_force;
-                let dir = (next_tail - head_pos).normalize_or_zero();
-                next_tail = if dir.length_squared() > 1e-6 {
-                    head_pos + dir * bone_length
-                } else {
-                    head_pos + rest_dir * bone_length
-                };
+                    let mut next_tail = curr_w + inertia + stiffness_force + external_force;
+                    let dir = (next_tail - head_pos).normalize_or_zero();
+                    next_tail = if dir.length_squared() > 1e-6 {
+                        head_pos + dir * bone_length
+                    } else {
+                        head_pos + rest_dir * bone_length
+                    };
 
-                for &cid in &collider_ids {
-                    if let Some(&(a, maybe_b, radius)) = collider_world.get(cid) {
-                        let min_dist = radius + hit_radius;
-                        let closest = match maybe_b {
-                            Some(b) => closest_point_on_segment(next_tail, a, b),
-                            None => a,
-                        };
-                        let diff = next_tail - closest;
-                        let dist_sq = diff.length_squared();
-                        if dist_sq < min_dist * min_dist {
-                            let push = if dist_sq > 1e-10 {
-                                diff / dist_sq.sqrt()
-                            } else {
-                                rest_dir
+                    for &cid in &collider_ids {
+                        if let Some(&(a, maybe_b, radius)) = collider_world.get(cid) {
+                            let min_dist = radius + hit_radius;
+                            let closest = match maybe_b {
+                                Some(b) => closest_point_on_segment(next_tail, a, b),
+                                None => a,
                             };
-                            next_tail = closest + push * min_dist;
-                            let re_dir = (next_tail - head_pos).normalize_or_zero();
-                            if re_dir.length_squared() > 1e-6 {
-                                next_tail = head_pos + re_dir * bone_length;
+                            let diff = next_tail - closest;
+                            let dist_sq = diff.length_squared();
+                            if dist_sq < min_dist * min_dist {
+                                let push = if dist_sq > 1e-10 {
+                                    diff / dist_sq.sqrt()
+                                } else {
+                                    rest_dir
+                                };
+                                next_tail = closest + push * min_dist;
+                                let re_dir = (next_tail - head_pos).normalize_or_zero();
+                                if re_dir.length_squared() > 1e-6 {
+                                    next_tail = head_pos + re_dir * bone_length;
+                                }
                             }
                         }
                     }
-                }
 
-                let next_center = center_inv.transform_point3(next_tail);
-                {
-                    let j = &mut self.spring_chains[chain_idx].joints[j_idx];
-                    j.prev_tail = curr_center;
-                    j.current_tail = next_center;
-                }
+                    let mut actual_dir = (next_tail - head_pos).normalize_or_zero();
+                    if actual_dir.length_squared() > 1e-6 {
+                        let max_angle = 55.0f32.to_radians();
+                        let dot = rest_dir.dot(actual_dir).clamp(-1.0, 1.0);
+                        let angle = dot.acos();
+                        if angle > max_angle {
+                            let clamped = Quat::from_rotation_arc(rest_dir, actual_dir)
+                                .slerp(Quat::IDENTITY, 1.0 - max_angle / angle);
+                            actual_dir = (clamped * rest_dir).normalize_or_zero();
+                            next_tail = head_pos + actual_dir * bone_length;
+                        }
 
-                let actual_dir = (next_tail - head_pos).normalize_or_zero();
-                if actual_dir.length_squared() > 1e-6 {
-                    let delta_world = Quat::from_rotation_arc(rest_dir, actual_dir);
-                    let new_world_rot = (delta_world * initial_world_rot).normalize();
-                    let new_local_rot = (parent_rot.inverse() * new_world_rot).normalize();
-                    let rest = &self.nodes[node];
-                    self.local_mats[node] = Mat4::from_scale_rotation_translation(
-                        rest.scale,
-                        new_local_rot,
-                        rest.translation,
-                    );
-                    self.propagate_subtree_world(node);
+                        let next_center = center_inv.transform_point3(next_tail);
+                        {
+                            let j = &mut self.spring_chains[chain_idx].joints[j_idx];
+                            j.prev_tail = curr_center;
+                            j.current_tail = next_center;
+                        }
+
+                        let delta_world = Quat::from_rotation_arc(rest_dir, actual_dir);
+                        let new_world_rot = (delta_world * initial_world_rot).normalize();
+                        let new_local_rot = (parent_rot.inverse() * new_world_rot).normalize();
+                        let rest = &self.nodes[node];
+                        self.local_mats[node] = Mat4::from_scale_rotation_translation(
+                            rest.scale,
+                            new_local_rot,
+                            rest.translation,
+                        );
+                        self.propagate_subtree_world(node);
+                    }
                 }
             }
         }
