@@ -30,7 +30,7 @@ RUN dnf -y install \
     glib2 \
     curl \
     && pip3 install --no-cache-dir --no-deps mediapipe==1.5.0 \
-    && pip3 install --no-cache-dir numpy absl-py flatbuffers \
+    && pip3 install --no-cache-dir numpy absl-py flatbuffers certifi opencv-python-headless matplotlib \
     && mkdir -p /usr/local/share/waytuber/models /usr/local/libexec \
     && curl -fsSL "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task" \
        -o /usr/local/share/waytuber/face_landmarker.task \
