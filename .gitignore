@@ -2,3 +2,4 @@
 Cargo.lock
 *.png
 !contrib/**/*.png
+__pycache__/
