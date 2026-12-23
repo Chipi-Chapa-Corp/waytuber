@@ -34,7 +34,6 @@ enum RenderCommand {
         path: PathBuf,
         reply: std::sync::mpsc::Sender<Result<String>>,
     },
-    SetAccent([u8; 3]),
     Shutdown,
 }
 
@@ -104,8 +103,11 @@ impl DaemonController {
         let search_dirs = Self::build_search_dirs(&paths, &config);
         let initial_entry = resolve_model_spec(&config.default_model, &search_dirs)
             .or_else(|err| {
-                tracing::warn!("configured default_model unavailable ({err}); falling back to builtin://waytuber-chan");
-                resolve_model_spec("builtin://waytuber-chan", &search_dirs)
+                tracing::warn!("configured default_model unavailable ({err}); loading first available model");
+                discover_models(&search_dirs)
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow!("no VTuber models found; install a .vrm/.glb/.png into {}", paths.models_dir.display()))
             })?;
 
         let exchange = Arc::new(FrameExchange::new(config.camera.width, config.camera.height));
@@ -135,12 +137,6 @@ impl DaemonController {
             portal_cam_telemetry.clone(),
             metrics.clone(),
         )?;
-
-        if let Some(hex) = &portals.accent_color {
-            if let Some(rgb) = waytuber_portals::parse_accent_rgb(hex) {
-                let _ = render_tx.send(RenderCommand::SetAccent(rgb));
-            }
-        }
 
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         render_tx
@@ -694,9 +690,6 @@ fn spawn_render_thread(
                             });
                             let _ = reply.send(res);
                         }
-                        RenderCommand::SetAccent(rgb) => {
-                            engine.set_accent_rgb(rgb);
-                        }
                         RenderCommand::Shutdown => return,
                     }
                 }
@@ -738,7 +731,6 @@ fn spawn_render_thread(
                                 });
                                 let _ = reply.send(res);
                             }
-                            RenderCommand::SetAccent(rgb) => engine.set_accent_rgb(rgb),
                             RenderCommand::Shutdown => return,
                         },
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -819,9 +811,7 @@ fn render_once(
     let ext = ExternalTrackingInput {
         mic_rms: mic_meter.rms(),
         mic_zcr: mic_meter.zcr(),
-        portal_yaw: portal_telemetry.yaw_hint(),
-        portal_pitch: portal_telemetry.pitch_hint(),
-        portal_active: portal_telemetry.is_active(),
+        face: portal_telemetry.sample(),
         vmc: vmc_state.snapshot(),
         manual_expressions,
     };

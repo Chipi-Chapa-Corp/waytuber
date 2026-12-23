@@ -1,12 +1,9 @@
 use crate::types::{ModelEntry, ModelKind};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-pub const BUILTIN_WAYTUBER_CHAN: &str = "builtin://waytuber-chan";
-pub const BUILTIN_NEON_FOX: &str = "builtin://neon-fox";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PngTuberManifest {
@@ -51,54 +48,50 @@ impl PngTuberManifest {
     }
 }
 
-pub fn builtin_models() -> Vec<ModelEntry> {
-    let common_expressions = vec![
-        "neutral".to_string(),
-        "happy".to_string(),
-        "sad".to_string(),
-        "angry".to_string(),
-        "surprised".to_string(),
-        "relaxed".to_string(),
-        "wink".to_string(),
-    ];
-    vec![
-        ModelEntry {
-            id: "waytuber-chan".to_string(),
-            name: "Waytuber-chan (Built-in)".to_string(),
-            kind: ModelKind::Builtin,
-            source: BUILTIN_WAYTUBER_CHAN.to_string(),
-            expressions: common_expressions.clone(),
-            bones: vec!["head".into(), "neck".into(), "leftEye".into(), "rightEye".into()],
-        },
-        ModelEntry {
-            id: "neon-fox".to_string(),
-            name: "Neon Fox (Built-in)".to_string(),
-            kind: ModelKind::Builtin,
-            source: BUILTIN_NEON_FOX.to_string(),
-            expressions: common_expressions,
-            bones: vec![
-                "head".into(),
-                "leftEar".into(),
-                "rightEar".into(),
-                "leftEye".into(),
-                "rightEye".into(),
-            ],
-        },
-    ]
+pub fn system_model_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(env_dir) = std::env::var("WAYTUBER_MODELS_DIR") {
+        dirs.push(PathBuf::from(env_dir));
+    }
+    dirs.push(PathBuf::from("/usr/local/share/waytuber/models"));
+    dirs.push(PathBuf::from("/usr/share/waytuber/models"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join("assets");
+            if sibling.is_dir() {
+                dirs.push(sibling);
+            }
+            if let Some(root) = parent.parent().and_then(|p| p.parent()) {
+                let repo_assets = root.join("assets");
+                if repo_assets.is_dir() {
+                    dirs.push(repo_assets);
+                }
+            }
+        }
+    }
+    let cwd_assets = PathBuf::from("assets");
+    if cwd_assets.is_dir() {
+        dirs.push(cwd_assets);
+    }
+    dirs
 }
 
 pub fn discover_models(search_dirs: &[PathBuf]) -> Vec<ModelEntry> {
-    let mut entries = builtin_models();
-    for dir in search_dirs {
+    let mut entries = Vec::new();
+    let mut seen_sources = HashSet::new();
+    let mut all_dirs: Vec<PathBuf> = search_dirs.to_vec();
+    all_dirs.extend(system_model_dirs());
+
+    for dir in all_dirs {
         if !dir.exists() {
             continue;
         }
-        scan_dir(dir, &mut entries);
+        scan_dir(&dir, &mut entries, &mut seen_sources);
     }
     entries
 }
 
-fn scan_dir(dir: &Path, entries: &mut Vec<ModelEntry>) {
+fn scan_dir(dir: &Path, entries: &mut Vec<ModelEntry>, seen: &mut HashSet<String>) {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
@@ -110,15 +103,19 @@ fn scan_dir(dir: &Path, entries: &mut Vec<ModelEntry>) {
             let manifest = path.join("avatar.toml");
             if manifest.is_file() {
                 if let Ok(entry) = inspect_model_path(&manifest) {
-                    entries.push(entry);
+                    if seen.insert(entry.source.clone()) {
+                        entries.push(entry);
+                    }
                 }
             } else {
-                scan_dir(&path, entries);
+                scan_dir(&path, entries, seen);
             }
             continue;
         }
         if let Ok(entry) = inspect_model_path(&path) {
-            entries.push(entry);
+            if seen.insert(entry.source.clone()) {
+                entries.push(entry);
+            }
         }
     }
 }
@@ -205,12 +202,6 @@ pub fn inspect_model_path(path: &Path) -> Result<ModelEntry> {
 
 pub fn resolve_model_spec(spec: &str, search_dirs: &[PathBuf]) -> Result<ModelEntry> {
     let trimmed = spec.trim();
-    if let Some(builtin) = builtin_models()
-        .into_iter()
-        .find(|m| m.source == trimmed || m.id.eq_ignore_ascii_case(trimmed))
-    {
-        return Ok(builtin);
-    }
 
     let candidate = PathBuf::from(trimmed);
     if candidate.exists() {
@@ -218,13 +209,13 @@ pub fn resolve_model_spec(spec: &str, search_dirs: &[PathBuf]) -> Result<ModelEn
     }
 
     let discovered = discover_models(search_dirs);
-    if let Some(found) = discovered.into_iter().find(|m| {
+    if let Some(found) = discovered.iter().find(|m| {
         m.id.eq_ignore_ascii_case(trimmed)
             || m.name.eq_ignore_ascii_case(trimmed)
             || m.source == trimmed
     }) {
-        return Ok(found);
+        return Ok(found.clone());
     }
 
-    bail!("model '{trimmed}' not found (pass a file path, builtin://waytuber-chan, or installed model id)")
+    bail!("model '{trimmed}' not found (pass a .vrm/.glb/.png/.toml path or installed model id)")
 }

@@ -2,15 +2,13 @@ use crate::idle::IdleAnimator;
 use crate::vmc::VmcSnapshot;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use waytuber_core::{TrackingConfig, TrackingFrame};
+use waytuber_core::{FaceTrackingSample, TrackingConfig, TrackingFrame};
 
 #[derive(Debug, Default)]
 pub struct ExternalTrackingInput {
     pub mic_rms: f32,
     pub mic_zcr: f32,
-    pub portal_yaw: f32,
-    pub portal_pitch: f32,
-    pub portal_active: bool,
+    pub face: FaceTrackingSample,
     pub vmc: VmcSnapshot,
     pub manual_expressions: BTreeMap<String, f32>,
 }
@@ -56,10 +54,41 @@ impl TrackingCombiner {
             target.body_sway = idle.body_sway;
         }
 
-        if cfg.camera_portal_enabled && input.portal_active {
-            target.head_yaw = input.portal_yaw;
-            target.head_pitch = input.portal_pitch;
-            target.eye_gaze_x = (input.portal_yaw * 1.4).clamp(-1.0, 1.0);
+        if cfg.camera_portal_enabled && input.face.detected {
+            let f = &input.face;
+            target.head_yaw = f.head_yaw;
+            target.head_pitch = f.head_pitch;
+            target.head_roll = f.head_roll;
+            target.head_x = f.head_x;
+            target.head_y = f.head_y;
+            target.eye_gaze_x = f.eye_gaze_x;
+            target.eye_gaze_y = f.eye_gaze_y;
+            target.blink_left = f.blink_left;
+            target.blink_right = f.blink_right;
+            target.mouth_aa = f.mouth_aa;
+            target.mouth_ih = f.mouth_ih;
+            target.mouth_ou = f.mouth_ou;
+            target.mouth_ee = f.mouth_ee;
+            target.mouth_oh = f.mouth_oh;
+            target.mouth_open = f
+                .mouth_aa
+                .max(f.mouth_oh * 0.9)
+                .max(f.mouth_ee * 0.65)
+                .max(f.mouth_ih * 0.6)
+                .max(f.mouth_ou * 0.65);
+
+            if f.happy > 0.02 {
+                target.expressions.insert("happy".into(), f.happy);
+            }
+            if f.angry > 0.02 {
+                target.expressions.insert("angry".into(), f.angry);
+            }
+            if f.sad > 0.02 {
+                target.expressions.insert("sad".into(), f.sad);
+            }
+            if f.surprised > 0.02 {
+                target.expressions.insert("surprised".into(), f.surprised);
+            }
         }
 
         let vmc_fresh = cfg.vmc_enabled
@@ -113,13 +142,13 @@ impl TrackingCombiner {
             if level > target.mouth_open {
                 target.mouth_open = level;
                 if input.mic_zcr > 0.16 {
-                    target.mouth_ee = level * 0.85;
-                    target.mouth_aa = level * 0.35;
+                    target.mouth_ee = target.mouth_ee.max(level * 0.85);
+                    target.mouth_aa = target.mouth_aa.max(level * 0.45);
                 } else if input.mic_zcr < 0.07 {
-                    target.mouth_oh = level * 0.85;
-                    target.mouth_ou = level * 0.45;
+                    target.mouth_oh = target.mouth_oh.max(level * 0.85);
+                    target.mouth_ou = target.mouth_ou.max(level * 0.45);
                 } else {
-                    target.mouth_aa = level;
+                    target.mouth_aa = target.mouth_aa.max(level);
                 }
             }
         }
@@ -129,13 +158,15 @@ impl TrackingCombiner {
             *entry = entry.max(w);
         }
 
-        let alpha_pose = 1.0 - (-12.0 * dt).exp();
-        let alpha_mouth = 1.0 - (-22.0 * dt).exp();
-        let alpha_blink = 1.0 - (-28.0 * dt).exp();
+        let alpha_pose = 1.0 - (-16.0 * dt).exp();
+        let alpha_mouth = 1.0 - (-26.0 * dt).exp();
+        let alpha_blink = 1.0 - (-32.0 * dt).exp();
 
         self.current.head_yaw = lerp(self.current.head_yaw, target.head_yaw, alpha_pose);
         self.current.head_pitch = lerp(self.current.head_pitch, target.head_pitch, alpha_pose);
         self.current.head_roll = lerp(self.current.head_roll, target.head_roll, alpha_pose);
+        self.current.head_x = lerp(self.current.head_x, target.head_x, alpha_pose);
+        self.current.head_y = lerp(self.current.head_y, target.head_y, alpha_pose);
         self.current.eye_gaze_x = lerp(self.current.eye_gaze_x, target.eye_gaze_x, alpha_pose);
         self.current.eye_gaze_y = lerp(self.current.eye_gaze_y, target.eye_gaze_y, alpha_pose);
         self.current.blink_left = lerp(self.current.blink_left, target.blink_left, alpha_blink);
@@ -149,7 +180,7 @@ impl TrackingCombiner {
         self.current.audio_level = lerp(self.current.audio_level, target.audio_level, alpha_mouth);
         self.current.breath = target.breath;
         self.current.body_sway = target.body_sway;
-        self.current.talking = target.talking || target.mouth_open > 0.2;
+        self.current.talking = target.talking || target.mouth_open > 0.18;
 
         let mut all_keys: Vec<String> = self.current.expressions.keys().cloned().collect();
         for k in target.expressions.keys() {
@@ -192,7 +223,7 @@ mod tests {
         let mut combiner = TrackingCombiner::new();
         let cfg = TrackingConfig::default();
         let ext = ExternalTrackingInput {
-            mic_rms: 0.2,
+            mic_rms: 0.1,
             mic_zcr: 0.1,
             ..Default::default()
         };
@@ -200,6 +231,30 @@ mod tests {
         assert!(frame.talking);
         assert!(frame.mouth_open > 0.2);
         assert!(frame.mouth_aa > 0.2);
+    }
+
+    #[test]
+    fn face_tracker_drives_mouth_blink_gaze_and_pose() {
+        let mut combiner = TrackingCombiner::new();
+        let mut cfg = TrackingConfig::default();
+        cfg.camera_portal_enabled = true;
+        cfg.mic_enabled = false;
+        let ext = ExternalTrackingInput {
+            face: FaceTrackingSample {
+                detected: true,
+                head_yaw: 0.3,
+                blink_left: 0.9,
+                mouth_aa: 0.85,
+                happy: 0.7,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let frame = combiner.update(0.2, &cfg, false, &ext);
+        assert!(frame.head_yaw > 0.2);
+        assert!(frame.blink_left > 0.7);
+        assert!(frame.mouth_aa > 0.7);
+        assert!(frame.expressions.get("happy").copied().unwrap_or(0.0) > 0.5);
     }
 
     #[test]

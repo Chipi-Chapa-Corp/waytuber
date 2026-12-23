@@ -24,9 +24,22 @@ RUN dnf -y install \
     mesa-vulkan-drivers \
     vulkan-loader \
     dbus-libs \
+    python3 \
+    python3-pip \
+    libGL \
+    glib2 \
+    curl \
+    && pip3 install --no-cache-dir --no-deps mediapipe==1.5.0 \
+    && pip3 install --no-cache-dir numpy absl-py flatbuffers \
+    && mkdir -p /usr/local/share/waytuber/models /usr/local/libexec \
+    && curl -fsSL "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task" \
+       -o /usr/local/share/waytuber/face_landmarker.task \
     && dnf clean all
 
 COPY --from=builder /src/target/release/waytuberd /usr/local/bin/waytuberd
 COPY --from=builder /src/target/release/waytuber /usr/local/bin/waytuber
+COPY assets/Seed-san.vrm /usr/local/share/waytuber/models/Seed-san.vrm
+COPY scripts/waytuber-face-tracker.py /usr/local/libexec/waytuber-face-tracker
+RUN chmod 0755 /usr/local/libexec/waytuber-face-tracker
 
 ENTRYPOINT ["/usr/local/bin/waytuberd"]

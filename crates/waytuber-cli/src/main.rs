@@ -4,9 +4,7 @@ use clap_complete::{Shell, generate};
 use futures_util::StreamExt;
 use std::fs;
 use std::path::PathBuf;
-use waytuber_core::{
-    AppPaths, DBUS_OBJECT_PATH, DBUS_SERVICE_NAME, DaemonStatus, ModelEntry, sample,
-};
+use waytuber_core::{DBUS_OBJECT_PATH, DBUS_SERVICE_NAME, DaemonStatus, ModelEntry};
 use zbus::proxy;
 
 #[proxy(
@@ -190,10 +188,6 @@ enum ModelAction {
     Load { spec: String },
     Pick,
     Info,
-    CreateSample {
-        #[arg(help = "Output directory (defaults to $XDG_DATA_HOME/waytuber/models)")]
-        dir: Option<PathBuf>,
-    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -317,36 +311,6 @@ async fn main() -> Result<()> {
                 CompletionShell::Fish => Shell::Fish,
             };
             generate(s, &mut cmd, "waytuber", &mut std::io::stdout());
-            return Ok(());
-        }
-        Commands::Model {
-            action: ModelAction::CreateSample { dir },
-        } => {
-            let target = match dir {
-                Some(d) => d,
-                None => {
-                    let paths = AppPaths::discover()?;
-                    paths.ensure_dirs()?;
-                    paths.models_dir
-                }
-            };
-            let created = sample::create_sample_models(&target)?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "pngtuber_manifest": created.pngtuber_manifest,
-                        "vrm_model": created.vrm_glb_path,
-                    })
-                );
-            } else {
-                println!("Created sample VTuber models:");
-                println!("  PNGTuber: {}", created.pngtuber_manifest.display());
-                println!("  VRM 3D:   {}", created.vrm_glb_path.display());
-                println!("Load them with:");
-                println!("  waytuber model load {}", created.pngtuber_manifest.display());
-                println!("  waytuber model load {}", created.vrm_glb_path.display());
-            }
             return Ok(());
         }
         Commands::Daemon {
@@ -507,7 +471,6 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            ModelAction::CreateSample { .. } => unreachable!(),
         },
         Commands::Expression { action } => match action {
             ExpressionAction::List => {

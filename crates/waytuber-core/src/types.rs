@@ -164,8 +164,8 @@ impl Default for TrackingConfig {
     fn default() -> Self {
         Self {
             mic_enabled: true,
-            mic_threshold: 0.025,
-            mic_gain: 5.5,
+            mic_threshold: 0.008,
+            mic_gain: 14.0,
             vmc_enabled: true,
             vmc_port: 39539,
             camera_portal_enabled: false,
@@ -175,10 +175,61 @@ impl Default for TrackingConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FaceTrackingSample {
+    pub detected: bool,
+    pub head_yaw: f32,
+    pub head_pitch: f32,
+    pub head_roll: f32,
+    pub head_x: f32,
+    pub head_y: f32,
+    pub eye_gaze_x: f32,
+    pub eye_gaze_y: f32,
+    pub blink_left: f32,
+    pub blink_right: f32,
+    pub mouth_aa: f32,
+    pub mouth_ih: f32,
+    pub mouth_ou: f32,
+    pub mouth_ee: f32,
+    pub mouth_oh: f32,
+    pub happy: f32,
+    pub angry: f32,
+    pub sad: f32,
+    pub surprised: f32,
+}
+
+impl Default for FaceTrackingSample {
+    fn default() -> Self {
+        Self {
+            detected: false,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            head_roll: 0.0,
+            head_x: 0.0,
+            head_y: 0.0,
+            eye_gaze_x: 0.0,
+            eye_gaze_y: 0.0,
+            blink_left: 0.0,
+            blink_right: 0.0,
+            mouth_aa: 0.0,
+            mouth_ih: 0.0,
+            mouth_ou: 0.0,
+            mouth_ee: 0.0,
+            mouth_oh: 0.0,
+            happy: 0.0,
+            angry: 0.0,
+            sad: 0.0,
+            surprised: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackingFrame {
     pub head_yaw: f32,
     pub head_pitch: f32,
     pub head_roll: f32,
+    pub head_x: f32,
+    pub head_y: f32,
     pub eye_gaze_x: f32,
     pub eye_gaze_y: f32,
     pub blink_left: f32,
@@ -202,6 +253,8 @@ impl Default for TrackingFrame {
             head_yaw: 0.0,
             head_pitch: 0.0,
             head_roll: 0.0,
+            head_x: 0.0,
+            head_y: 0.0,
             eye_gaze_x: 0.0,
             eye_gaze_y: 0.0,
             blink_left: 0.0,
@@ -224,7 +277,6 @@ impl Default for TrackingFrame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelKind {
-    Builtin,
     Vrm,
     Gltf,
     PngTuber,
@@ -233,7 +285,6 @@ pub enum ModelKind {
 impl fmt::Display for ModelKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Builtin => f.write_str("builtin"),
             Self::Vrm => f.write_str("vrm"),
             Self::Gltf => f.write_str("gltf"),
             Self::PngTuber => f.write_str("pngtuber"),

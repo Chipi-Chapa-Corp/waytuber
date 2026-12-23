@@ -4,25 +4,26 @@ use pw::spa;
 use spa::pod::Pod;
 use spa::pod::serialize::PodSerializer;
 use std::cell::Cell;
-use std::io::Cursor;
+use std::io::{BufRead, BufReader, Cursor, Write};
 use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use waytuber_core::FaceTrackingSample;
 
 pub struct PortalCameraTelemetry {
     active: AtomicBool,
-    yaw_hint: AtomicU32,
-    pitch_hint: AtomicU32,
+    sample: Mutex<FaceTrackingSample>,
 }
 
 impl PortalCameraTelemetry {
     pub fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
-            yaw_hint: AtomicU32::new(0.0f32.to_bits()),
-            pitch_hint: AtomicU32::new(0.0f32.to_bits()),
+            sample: Mutex::new(FaceTrackingSample::default()),
         }
     }
 
@@ -30,12 +31,14 @@ impl PortalCameraTelemetry {
         self.active.load(Ordering::Relaxed)
     }
 
-    pub fn yaw_hint(&self) -> f32 {
-        f32::from_bits(self.yaw_hint.load(Ordering::Relaxed))
+    pub fn sample(&self) -> FaceTrackingSample {
+        self.sample.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    pub fn pitch_hint(&self) -> f32 {
-        f32::from_bits(self.pitch_hint.load(Ordering::Relaxed))
+    fn update(&self, next: FaceTrackingSample) {
+        if let Ok(mut guard) = self.sample.lock() {
+            *guard = next;
+        }
     }
 }
 
@@ -45,13 +48,54 @@ impl Default for PortalCameraTelemetry {
     }
 }
 
+struct LatestFrameSlot {
+    data: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    ready: Condvar,
+    shutdown: AtomicBool,
+}
+
+impl LatestFrameSlot {
+    fn new() -> Self {
+        Self {
+            data: Mutex::new(None),
+            ready: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+
+    fn publish(&self, w: u32, h: u32, rgb: Vec<u8>) {
+        if let Ok(mut guard) = self.data.try_lock() {
+            *guard = Some((w, h, rgb));
+            self.ready.notify_one();
+        }
+    }
+
+    fn take(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let mut guard = self.data.lock().ok()?;
+        while guard.is_none() {
+            if self.shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+            guard = self.ready.wait(guard).ok()?;
+        }
+        guard.take()
+    }
+
+    fn close(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.ready.notify_all();
+    }
+}
+
 enum CaptureCommand {
     Shutdown,
 }
 
 pub struct PortalCameraHandle {
     sender: pw::channel::Sender<CaptureCommand>,
-    thread: Option<JoinHandle<()>>,
+    pw_thread: Option<JoinHandle<()>>,
+    tracker_thread: Option<JoinHandle<()>>,
+    frame_slot: Arc<LatestFrameSlot>,
     telemetry: Arc<PortalCameraTelemetry>,
 }
 
@@ -62,20 +106,33 @@ impl PortalCameraHandle {
     ) -> Result<Self> {
         crate::init_pipewire();
         let (tx, rx) = pw::channel::channel::<CaptureCommand>();
-        let tele_clone = telemetry.clone();
+        let frame_slot = Arc::new(LatestFrameSlot::new());
 
-        let thread = thread::Builder::new()
+        let slot_for_tracker = frame_slot.clone();
+        let tele_for_tracker = telemetry.clone();
+        let tracker_thread = thread::Builder::new()
+            .name("waytuber-face-tracker".to_string())
+            .spawn(move || {
+                run_face_tracker_worker(slot_for_tracker, tele_for_tracker);
+            })?;
+
+        let slot_for_pw = frame_slot.clone();
+        let tele_for_pw = telemetry.clone();
+        let pw_thread = thread::Builder::new()
             .name("waytuber-portal-cam".to_string())
             .spawn(move || {
-                if let Err(err) = run_capture_loop(fd, tele_clone.clone(), rx) {
+                if let Err(err) = run_capture_loop(fd, tele_for_pw.clone(), slot_for_pw, rx) {
                     tracing::warn!("Portal camera capture loop stopped: {err:#}");
                 }
-                tele_clone.active.store(false, Ordering::Relaxed);
+                tele_for_pw.active.store(false, Ordering::Relaxed);
+                tele_for_pw.update(FaceTrackingSample::default());
             })?;
 
         Ok(Self {
             sender: tx,
-            thread: Some(thread),
+            pw_thread: Some(pw_thread),
+            tracker_thread: Some(tracker_thread),
+            frame_slot,
             telemetry,
         })
     }
@@ -86,7 +143,11 @@ impl PortalCameraHandle {
 
     pub fn stop(mut self) {
         let _ = self.sender.send(CaptureCommand::Shutdown);
-        if let Some(handle) = self.thread.take() {
+        self.frame_slot.close();
+        if let Some(handle) = self.pw_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.tracker_thread.take() {
             let _ = handle.join();
         }
     }
@@ -95,15 +156,87 @@ impl PortalCameraHandle {
 impl Drop for PortalCameraHandle {
     fn drop(&mut self) {
         let _ = self.sender.send(CaptureCommand::Shutdown);
-        if let Some(handle) = self.thread.take() {
+        self.frame_slot.close();
+        if let Some(handle) = self.pw_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.tracker_thread.take() {
             let _ = handle.join();
         }
     }
 }
 
+fn find_tracker_script() -> Option<PathBuf> {
+    let candidates = [
+        std::env::var("WAYTUBER_TRACKER_BIN").ok().map(PathBuf::from),
+        Some(PathBuf::from("/usr/local/libexec/waytuber-face-tracker")),
+        Some(PathBuf::from("scripts/waytuber-face-tracker.py")),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+fn run_face_tracker_worker(slot: Arc<LatestFrameSlot>, telemetry: Arc<PortalCameraTelemetry>) {
+    let Some(script) = find_tracker_script() else {
+        tracing::warn!("waytuber-face-tracker script not found; face blendshape tracking disabled");
+        return;
+    };
+
+    let mut child = match Command::new("python3")
+        .arg(&script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::error!("failed to spawn MediaPipe face tracker ({}): {err}", script.display());
+            return;
+        }
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        return;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        return;
+    };
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    tracing::info!(script = %script.display(), "MediaPipe 52-blendshape face tracker started");
+
+    while let Some((w, h, rgb)) = slot.take() {
+        let mut hdr = [0u8; 8];
+        hdr[0..4].copy_from_slice(&w.to_le_bytes());
+        hdr[4..8].copy_from_slice(&h.to_le_bytes());
+        if stdin.write_all(&hdr).is_err()
+            || stdin.write_all(&rgb).is_err()
+            || stdin.flush().is_err()
+        {
+            break;
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Ok(sample) = serde_json::from_str::<FaceTrackingSample>(&line) {
+                    telemetry.update(sample);
+                }
+            }
+        }
+    }
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_capture_loop(
     fd: OwnedFd,
     telemetry: Arc<PortalCameraTelemetry>,
+    frame_slot: Arc<LatestFrameSlot>,
     rx: pw::channel::Receiver<CaptureCommand>,
 ) -> Result<()> {
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
@@ -173,14 +306,13 @@ fn run_capture_loop(
     }
 
     let stream = pw::stream::StreamBox::new(&core, "waytuber-portal-tracker", props)?;
-    let width_cell = Rc::new(Cell::new(320u32));
-    let height_cell = Rc::new(Cell::new(240u32));
-    let is_yuy2_cell = Rc::new(Cell::new(false));
+    let width_cell = Rc::new(Cell::new(640u32));
+    let height_cell = Rc::new(Cell::new(480u32));
+    let format_cell = Rc::new(Cell::new(spa::param::video::VideoFormat::YUY2));
     let width_cb = width_cell.clone();
     let height_cb = height_cell.clone();
-    let yuy2_cb = is_yuy2_cell.clone();
+    let format_cb = format_cell.clone();
     let tele_state = telemetry.clone();
-    let tele_proc = telemetry.clone();
 
     let _listener = stream
         .add_local_listener_with_user_data(())
@@ -202,8 +334,7 @@ fn run_capture_loop(
                         width_cb.set(s.width);
                         height_cb.set(s.height);
                     }
-                    let is_yuy2 = info.format() == spa::param::video::VideoFormat::YUY2;
-                    yuy2_cb.set(is_yuy2);
+                    format_cb.set(info.format());
                     tracing::info!(
                         width = s.width,
                         height = s.height,
@@ -229,56 +360,9 @@ fn run_capture_loop(
             };
             let w = width_cell.get() as usize;
             let h = height_cell.get() as usize;
-            let is_yuy2 = is_yuy2_cell.get();
-            let bpp = if is_yuy2 { 2 } else { 4 };
-            if w < 16 || h < 16 || raw.len() < w * h * bpp {
-                return;
-            }
-
-            let mut sum_x = 0.0f32;
-            let mut sum_y = 0.0f32;
-            let mut sum_w = 0.0f32;
-            let step = 8usize;
-            for y in (h / 6..(h * 5) / 6).step_by(step) {
-                for x in (w / 6..(w * 5) / 6).step_by(step) {
-                    let weight = if is_yuy2 {
-                        let idx = (y * w + (x & !1)) * 2;
-                        let y_val = raw[idx] as f32;
-                        let u_val = raw[idx + 1] as f32;
-                        let v_val = raw[idx + 3] as f32;
-                        let skin_like = if (77.0..=127.0).contains(&u_val)
-                            && (133.0..=173.0).contains(&v_val)
-                        {
-                            3.0
-                        } else {
-                            0.25
-                        };
-                        (y_val / 255.0) * skin_like
-                    } else {
-                        let idx = (y * w + x) * 4;
-                        let b = raw[idx] as f32;
-                        let g = raw[idx + 1] as f32;
-                        let r = raw[idx + 2] as f32;
-                        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                        let skin_like = if r > 80.0 && r > g && g > b * 0.85 {
-                            2.5
-                        } else {
-                            0.35
-                        };
-                        (luma / 255.0) * skin_like
-                    };
-                    sum_x += (x as f32 / w as f32 - 0.5) * weight;
-                    sum_y += (y as f32 / h as f32 - 0.5) * weight;
-                    sum_w += weight;
-                }
-            }
-            if sum_w > 1.0 {
-                let yaw = (-sum_x / sum_w * 2.2).clamp(-0.5, 0.5);
-                let pitch = (-sum_y / sum_w * 1.6).clamp(-0.35, 0.35);
-                tele_proc.yaw_hint.store(yaw.to_bits(), Ordering::Relaxed);
-                tele_proc
-                    .pitch_hint
-                    .store(pitch.to_bits(), Ordering::Relaxed);
+            let fmt = format_cell.get();
+            if let Some((dw, dh, rgb)) = convert_to_downsampled_rgb(raw, w, h, fmt) {
+                frame_slot.publish(dw, dh, rgb);
             }
         })
         .register()?;
@@ -359,6 +443,70 @@ fn run_capture_loop(
 
     mainloop.run();
     Ok(())
+}
+
+fn convert_to_downsampled_rgb(
+    raw: &[u8],
+    w: usize,
+    h: usize,
+    fmt: spa::param::video::VideoFormat,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if w < 16 || h < 16 {
+        return None;
+    }
+    let step = if w >= 640 { 2 } else { 1 };
+    let dw = w / step;
+    let dh = h / step;
+    let mut rgb = Vec::with_capacity(dw * dh * 3);
+
+    match fmt {
+        spa::param::video::VideoFormat::YUY2 => {
+            if raw.len() < w * h * 2 {
+                return None;
+            }
+            for y in (0..h).step_by(step).take(dh) {
+                let row = y * w * 2;
+                for x in (0..w).step_by(step).take(dw) {
+                    let pair = row + (x & !1) * 2;
+                    let y_val = if x & 1 == 0 {
+                        raw[pair] as i32
+                    } else {
+                        raw[pair + 2] as i32
+                    };
+                    let u_val = raw[pair + 1] as i32 - 128;
+                    let v_val = raw[pair + 3] as i32 - 128;
+                    let c = (y_val - 16).max(0);
+                    let r = ((298 * c + 409 * v_val + 128) >> 8).clamp(0, 255) as u8;
+                    let g = ((298 * c - 100 * u_val - 208 * v_val + 128) >> 8).clamp(0, 255) as u8;
+                    let b = ((298 * c + 516 * u_val + 128) >> 8).clamp(0, 255) as u8;
+                    rgb.extend_from_slice(&[r, g, b]);
+                }
+            }
+        }
+        spa::param::video::VideoFormat::RGBA | spa::param::video::VideoFormat::RGBx => {
+            if raw.len() < w * h * 4 {
+                return None;
+            }
+            for y in (0..h).step_by(step).take(dh) {
+                for x in (0..w).step_by(step).take(dw) {
+                    let idx = (y * w + x) * 4;
+                    rgb.extend_from_slice(&[raw[idx], raw[idx + 1], raw[idx + 2]]);
+                }
+            }
+        }
+        _ => {
+            if raw.len() < w * h * 4 {
+                return None;
+            }
+            for y in (0..h).step_by(step).take(dh) {
+                for x in (0..w).step_by(step).take(dw) {
+                    let idx = (y * w + x) * 4;
+                    rgb.extend_from_slice(&[raw[idx + 2], raw[idx + 1], raw[idx]]);
+                }
+            }
+        }
+    }
+    Some((dw as u32, dh as u32, rgb))
 }
 
 fn build_capture_buffers_pod() -> Vec<u8> {

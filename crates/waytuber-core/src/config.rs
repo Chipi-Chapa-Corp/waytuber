@@ -53,9 +53,9 @@ pub struct WaytuberConfig {
 impl Default for WaytuberConfig {
     fn default() -> Self {
         Self {
-            default_model: "builtin://waytuber-chan".to_string(),
+            default_model: "Seed-san".to_string(),
             notifications_enabled: true,
-            global_shortcuts_enabled: true,
+            global_shortcuts_enabled: false,
             extra_model_dirs: Vec::new(),
             camera: CameraConfig::default(),
             tracking: TrackingConfig::default(),
