@@ -866,6 +866,27 @@ def main() -> None:
                 arkit["mouthClose"] = max(arkit.get("mouthClose", 0.0), 0.55)
                 arkit["jawOpen"] = round(arkit.get("jawOpen", 0.0) * 0.25, 4)
 
+            crops = None
+            if face_lms and len(face_lms) > 386:
+                le_cx = 0.5 * (face_lms[33].x + face_lms[133].x)
+                le_cy = 0.5 * (face_lms[159].y + face_lms[145].y)
+                le_w = max(0.03, math.hypot(face_lms[133].x - face_lms[33].x, face_lms[133].y - face_lms[33].y) * 1.95)
+                re_cx = 0.5 * (face_lms[362].x + face_lms[263].x)
+                re_cy = 0.5 * (face_lms[386].y + face_lms[374].y)
+                re_w = max(0.03, math.hypot(face_lms[263].x - face_lms[362].x, face_lms[263].y - face_lms[362].y) * 1.95)
+                eye_dx = re_cx - le_cx
+                eye_dy = re_cy - le_cy
+                face_roll = math.atan2(eye_dy, max(abs(eye_dx), 1e-4))
+                m_cx = 0.5 * (face_lms[61].x + face_lms[291].x)
+                m_cy = 0.5 * (face_lms[13].y + face_lms[14].y)
+                m_size = max(0.05, math.hypot(face_lms[291].x - face_lms[61].x, face_lms[291].y - face_lms[61].y) * 1.85)
+                crops = {
+                    "left_eye": [round(float(re_cx), 4), round(float(re_cy), 4), round(float(re_w), 4), round(float(re_w * 0.68), 4)],
+                    "right_eye": [round(float(le_cx), 4), round(float(le_cy), 4), round(float(le_w), 4), round(float(le_w * 0.68), 4)],
+                    "mouth": [round(float(m_cx), 4), round(float(m_cy), 4), round(float(m_size), 4), round(float(m_size), 4)],
+                    "roll": round(float(face_roll), 4),
+                }
+
             out = {
                 "detected": True,
                 "head_yaw": round(yaw, 4),
@@ -889,6 +910,8 @@ def main() -> None:
                 "arkit": arkit,
                 "bone_rotations": bone_rotations,
             }
+            if crops is not None:
+                out["crops"] = crops
             if debug_on:
                 out["debug"] = build_debug_payload(face_lms, pose_res, detected_hands, mouth_shown, fps_ema)
             stdout.write(json.dumps(out, separators=(",", ":")) + "\n")

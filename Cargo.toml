@@ -9,6 +9,7 @@ members = [
     "crates/waytuberd",
     "crates/waytuber-cli",
 ]
+exclude = ["crates/waytuber-studio"]
 
 [workspace.package]
 version = "0.1.0"

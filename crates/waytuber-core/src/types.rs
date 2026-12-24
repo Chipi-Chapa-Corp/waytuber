@@ -200,6 +200,14 @@ pub struct TrackingDebugData {
     pub hands_detected: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct FaceCropAnchors {
+    pub left_eye: [f32; 4],
+    pub right_eye: [f32; 4],
+    pub mouth: [f32; 4],
+    pub roll: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FaceTrackingSample {
     pub detected: bool,
@@ -245,6 +253,8 @@ pub struct FaceTrackingSample {
     pub bone_rotations: BTreeMap<String, [f32; 4]>,
     #[serde(default)]
     pub debug: Option<TrackingDebugData>,
+    #[serde(default)]
+    pub crops: Option<FaceCropAnchors>,
 }
 
 impl Default for FaceTrackingSample {
@@ -272,6 +282,7 @@ impl Default for FaceTrackingSample {
             arkit: BTreeMap::new(),
             bone_rotations: BTreeMap::new(),
             debug: None,
+            crops: None,
         }
     }
 }
@@ -374,7 +385,88 @@ pub struct TrackingStatus {
     pub active_camera_device: Option<String>,
     #[serde(default)]
     pub calibrated: bool,
+    #[serde(default)]
+    pub eyes_model_loaded: bool,
+    #[serde(default)]
+    pub tongue_model_loaded: bool,
     pub talking: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainingEmoteProgress {
+    pub id: String,
+    pub title: String,
+    pub instruction: String,
+    pub captured: u32,
+    pub target: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainedModelSummary {
+    pub name: String,
+    pub onnx_path: String,
+    pub samples: u32,
+    pub val_loss: f32,
+    pub val_score: f32,
+    pub score_label: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainingState {
+    pub phase: String,
+    pub emote_index: u32,
+    pub total_emotes: u32,
+    pub emote_id: String,
+    pub emote_title: String,
+    pub instruction: String,
+    pub recording: bool,
+    pub countdown_sec: f32,
+    pub current_captured: u32,
+    pub current_target: u32,
+    pub total_captured: u32,
+    pub has_saved_dataset: bool,
+    pub emotes: Vec<TrainingEmoteProgress>,
+    pub active_model_stage: String,
+    pub epoch: u32,
+    pub total_epochs: u32,
+    pub progress: f32,
+    pub train_loss: f32,
+    pub val_metric: f32,
+    pub elapsed_sec: f32,
+    pub face_detected: bool,
+    pub error: Option<String>,
+    pub trained_models: Vec<TrainedModelSummary>,
+}
+
+impl Default for TrainingState {
+    fn default() -> Self {
+        Self {
+            phase: "idle".to_string(),
+            emote_index: 0,
+            total_emotes: 7,
+            emote_id: String::new(),
+            emote_title: String::new(),
+            instruction: String::new(),
+            recording: false,
+            countdown_sec: 0.0,
+            current_captured: 0,
+            current_target: 36,
+            total_captured: 0,
+            has_saved_dataset: false,
+            emotes: Vec::new(),
+            active_model_stage: String::new(),
+            epoch: 0,
+            total_epochs: 0,
+            progress: 0.0,
+            train_loss: 0.0,
+            val_metric: 0.0,
+            elapsed_sec: 0.0,
+            face_detected: false,
+            error: None,
+            trained_models: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 use waytuber_core::{
     AppPaths, CalibrationState, CameraConfig, ColorRgba, DaemonEvent, DaemonStatus, ModelEntry,
-    PortalCapabilities, PoseOverride, TrackingConfig, TrackingStatus, WaytuberConfig,
-    discover_models, resolve_model_spec,
+    PortalCapabilities, PoseOverride, TrackingConfig, TrackingStatus, TrainingState,
+    WaytuberConfig, discover_models, resolve_model_spec,
 };
 use waytuber_pipewire::{
     FrameExchange, MicMeter, MicMonitorHandle, PortalCameraHandle, PortalCameraTelemetry,
@@ -21,7 +21,8 @@ use waytuber_portals::{
 };
 use waytuber_render::RenderEngine;
 use waytuber_tracking::{
-    CalibrationProfile, ExternalTrackingInput, TrackingCombiner, VmcReceiver, VmcState,
+    CalibrationProfile, ExternalTrackingInput, PersonalModels, RecordedDataset, TrackingCombiner,
+    TrainingCaptureSession, VmcReceiver, VmcState, spawn_training_job,
 };
 use zbus::fdo;
 use zbus::interface;
@@ -34,6 +35,20 @@ enum CalibrationCommand {
     Skip,
     Cancel,
     Reset,
+}
+
+enum TrainingCommand {
+    StartCapture,
+    SetRecording(bool),
+    Next,
+    Back,
+    Redo,
+    CancelCapture,
+    ExtractDataset {
+        reply: std::sync::mpsc::Sender<RecordedDataset>,
+    },
+    ApplyTrainedModels(PersonalModels),
+    ResetModels,
 }
 
 enum RenderCommand {
@@ -49,6 +64,10 @@ enum RenderCommand {
         action: CalibrationCommand,
         reply: std::sync::mpsc::Sender<CalibrationState>,
     },
+    Training {
+        action: TrainingCommand,
+        reply: std::sync::mpsc::Sender<TrainingState>,
+    },
     Recalibrate,
     Shutdown,
 }
@@ -61,6 +80,7 @@ struct SharedRenderState {
     camera_enabled: bool,
     camera_streaming: bool,
     calibration_active: bool,
+    training_capture_active: bool,
 }
 
 struct RenderMetrics {
@@ -68,6 +88,8 @@ struct RenderMetrics {
     frames_rendered: AtomicU64,
     talking: AtomicBool,
     calibrated: AtomicBool,
+    eyes_model_loaded: AtomicBool,
+    tongue_model_loaded: AtomicBool,
 }
 
 impl RenderMetrics {
@@ -77,6 +99,8 @@ impl RenderMetrics {
             frames_rendered: AtomicU64::new(0),
             talking: AtomicBool::new(false),
             calibrated: AtomicBool::new(false),
+            eyes_model_loaded: AtomicBool::new(false),
+            tongue_model_loaded: AtomicBool::new(false),
         }
     }
 }
@@ -106,6 +130,8 @@ pub struct DaemonController {
     portal_cam_telemetry: Arc<PortalCameraTelemetry>,
     metrics: Arc<RenderMetrics>,
     calibration_state: Arc<StdMutex<CalibrationState>>,
+    training_state: Arc<StdMutex<TrainingState>>,
+    training_cancel: Arc<AtomicBool>,
     event_tx: mpsc::UnboundedSender<DaemonEvent>,
     shutdown_tx: mpsc::UnboundedSender<()>,
 }
@@ -137,6 +163,8 @@ impl DaemonController {
         portal_cam_telemetry.set_debug_enabled(config.tracking.debug_overlay);
         let metrics = Arc::new(RenderMetrics::new());
         let calibration_state = Arc::new(StdMutex::new(CalibrationState::default()));
+        let training_state = Arc::new(StdMutex::new(TrainingState::default()));
+        let training_cancel = Arc::new(AtomicBool::new(false));
 
         let render_state = Arc::new(StdMutex::new(SharedRenderState {
             camera_config: config.camera.clone(),
@@ -146,6 +174,7 @@ impl DaemonController {
             camera_enabled: config.camera.auto_start,
             camera_streaming: false,
             calibration_active: false,
+            training_capture_active: false,
         }));
 
         let (render_tx, render_rx) = std::sync::mpsc::channel::<RenderCommand>();
@@ -153,6 +182,8 @@ impl DaemonController {
             config.camera.width,
             config.camera.height,
             paths.calibration_file.clone(),
+            paths.tracking_models_dir.clone(),
+            paths.dataset_dir.clone(),
             render_state.clone(),
             render_rx,
             exchange.clone(),
@@ -161,6 +192,7 @@ impl DaemonController {
             portal_cam_telemetry.clone(),
             metrics.clone(),
             calibration_state.clone(),
+            training_state.clone(),
         )?;
 
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -255,6 +287,8 @@ impl DaemonController {
             portal_cam_telemetry,
             metrics,
             calibration_state,
+            training_state,
+            training_cancel,
             event_tx,
             shutdown_tx,
         };
@@ -308,6 +342,8 @@ impl DaemonController {
                 face_detected: self.portal_cam_telemetry.face_detected(),
                 active_camera_device: self.portal_cam_telemetry.active_device(),
                 calibrated: self.metrics.calibrated.load(Ordering::Relaxed),
+                eyes_model_loaded: self.metrics.eyes_model_loaded.load(Ordering::Relaxed),
+                tongue_model_loaded: self.metrics.tongue_model_loaded.load(Ordering::Relaxed),
                 talking: self.metrics.talking.load(Ordering::Relaxed),
             },
             portals: inner.portals.clone(),
@@ -696,10 +732,150 @@ impl DaemonController {
 
     async fn finish_calibration_flags(&self) {
         let debug_overlay = self.inner.lock().await.config.tracking.debug_overlay;
-        if let Ok(mut rs) = self.render_state.lock() {
+        let still_training = if let Ok(mut rs) = self.render_state.lock() {
             rs.calibration_active = false;
+            rs.training_capture_active
+        } else {
+            false
+        };
+        self.portal_cam_telemetry
+            .set_debug_enabled(debug_overlay || still_training);
+    }
+
+    async fn send_training_cmd(&self, action: TrainingCommand) -> Result<TrainingState> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.render_tx
+            .send(RenderCommand::Training {
+                action,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("render thread disconnected"))?;
+        tokio::task::spawn_blocking(move || reply_rx.recv())
+            .await
+            .context("joining training command")?
+            .context("receiving training state")
+    }
+
+    pub async fn start_training_capture(&self) -> Result<TrainingState> {
+        let (need_camera, need_face, track_cfg) = {
+            let inner = self.inner.lock().await;
+            (
+                inner.camera.is_none(),
+                !inner.config.tracking.camera_portal_enabled,
+                inner.config.tracking.clone(),
+            )
+        };
+        if need_camera {
+            let _ = self.set_camera_enabled(true).await;
         }
-        self.portal_cam_telemetry.set_debug_enabled(debug_overlay);
+        if need_face {
+            let mut next_cfg = track_cfg;
+            next_cfg.camera_portal_enabled = true;
+            let _ = self.configure_tracking(next_cfg).await;
+        }
+        if let Ok(mut rs) = self.render_state.lock() {
+            rs.training_capture_active = true;
+        }
+        self.portal_cam_telemetry.set_debug_enabled(true);
+        self.portal_cam_telemetry.set_frame_capture_enabled(true);
+        self.send_training_cmd(TrainingCommand::StartCapture).await
+    }
+
+    pub async fn training_set_recording(&self, recording: bool) -> Result<TrainingState> {
+        self.send_training_cmd(TrainingCommand::SetRecording(recording))
+            .await
+    }
+
+    pub async fn training_next(&self) -> Result<TrainingState> {
+        self.send_training_cmd(TrainingCommand::Next).await
+    }
+
+    pub async fn training_back(&self) -> Result<TrainingState> {
+        self.send_training_cmd(TrainingCommand::Back).await
+    }
+
+    pub async fn training_redo(&self) -> Result<TrainingState> {
+        self.send_training_cmd(TrainingCommand::Redo).await
+    }
+
+    pub async fn start_training_run(&self) -> Result<TrainingState> {
+        let (dataset_tx, dataset_rx) = std::sync::mpsc::channel();
+        let _ = self
+            .send_training_cmd(TrainingCommand::ExtractDataset { reply: dataset_tx })
+            .await?;
+        let dataset = tokio::task::spawn_blocking(move || dataset_rx.recv())
+            .await
+            .context("joining dataset extract")?
+            .context("receiving dataset")?;
+        if dataset.samples.len() < 24 {
+            return Err(anyhow!(
+                "record at least a few emotes before training (have {} samples)",
+                dataset.samples.len()
+            ));
+        }
+
+        let (tracking_dir, dataset_dir, debug_pref) = {
+            let inner = self.inner.lock().await;
+            (
+                inner.paths.tracking_models_dir.clone(),
+                inner.paths.dataset_dir.clone(),
+                inner.config.tracking.debug_overlay,
+            )
+        };
+        let _ = dataset.save(&dataset_dir);
+
+        if let Ok(mut rs) = self.render_state.lock() {
+            rs.training_capture_active = false;
+        }
+        self.portal_cam_telemetry.set_debug_enabled(debug_pref);
+
+        self.training_cancel.store(false, Ordering::Relaxed);
+        if let Ok(mut st) = self.training_state.lock() {
+            st.phase = "training".to_string();
+            st.recording = false;
+            st.active_model_stage = "Preparing dataset…".to_string();
+            st.progress = 0.02;
+            st.epoch = 0;
+            st.total_epochs = 28;
+            st.error = None;
+        }
+
+        let render_tx = self.render_tx.clone();
+        let state_out = self.training_state.clone();
+        let cancel = self.training_cancel.clone();
+        spawn_training_job(dataset, tracking_dir, state_out, cancel, move |res| {
+            if let Ok(models) = res {
+                let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+                let _ = render_tx.send(RenderCommand::Training {
+                    action: TrainingCommand::ApplyTrainedModels(models),
+                    reply: reply_tx,
+                });
+            }
+        });
+
+        Ok(self.training_state())
+    }
+
+    pub async fn cancel_training(&self) -> Result<TrainingState> {
+        self.training_cancel.store(true, Ordering::Relaxed);
+        let debug_pref = self.inner.lock().await.config.tracking.debug_overlay;
+        if let Ok(mut rs) = self.render_state.lock() {
+            rs.training_capture_active = false;
+        }
+        self.portal_cam_telemetry.set_debug_enabled(debug_pref);
+        self.send_training_cmd(TrainingCommand::CancelCapture).await
+    }
+
+    pub async fn reset_trained_models(&self) -> Result<TrainingState> {
+        self.training_cancel.store(true, Ordering::Relaxed);
+        self.send_training_cmd(TrainingCommand::ResetModels).await
+    }
+
+    pub fn training_state(&self) -> TrainingState {
+        self.training_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub async fn try_hotplug_camera(&self) {
@@ -838,6 +1014,8 @@ fn spawn_render_thread(
     init_w: u32,
     init_h: u32,
     calibration_file: PathBuf,
+    tracking_models_dir: PathBuf,
+    dataset_dir: PathBuf,
     shared: Arc<StdMutex<SharedRenderState>>,
     rx: std::sync::mpsc::Receiver<RenderCommand>,
     exchange: Arc<FrameExchange>,
@@ -846,6 +1024,7 @@ fn spawn_render_thread(
     portal_telemetry: Arc<PortalCameraTelemetry>,
     metrics: Arc<RenderMetrics>,
     calibration_state: Arc<StdMutex<CalibrationState>>,
+    training_state: Arc<StdMutex<TrainingState>>,
 ) -> Result<JoinHandle<()>> {
     let handle = thread::Builder::new()
         .name("waytuber-render".to_string())
@@ -866,6 +1045,22 @@ fn spawn_render_thread(
             if let Ok(mut cs) = calibration_state.lock() {
                 *cs = combiner.calibration_state();
             }
+
+            let mut personal_models = PersonalModels::load(&tracking_models_dir);
+            metrics
+                .eyes_model_loaded
+                .store(personal_models.eyes.is_some(), Ordering::Relaxed);
+            metrics
+                .tongue_model_loaded
+                .store(personal_models.tongue.is_some(), Ordering::Relaxed);
+            portal_telemetry.set_frame_capture_enabled(personal_models.has_any());
+
+            let initial_dataset = RecordedDataset::load(&dataset_dir).unwrap_or_default();
+            let mut training_capture = TrainingCaptureSession::new(initial_dataset);
+            if let Ok(mut ts) = training_state.lock() {
+                *ts = training_capture.build_state(&personal_models, None);
+            }
+
             let start = Instant::now();
             let mut last_tick = Instant::now();
             let mut fps_window_start = Instant::now();
@@ -903,7 +1098,7 @@ fn spawn_render_thread(
                 if !state.active {
                     let debug_pref = if let Ok(mut guard) = shared.lock() {
                         guard.calibration_active = false;
-                        guard.tracking_config.debug_overlay
+                        guard.tracking_config.debug_overlay || guard.training_capture_active
                     } else {
                         false
                     };
@@ -913,6 +1108,91 @@ fn spawn_render_thread(
                     *cs = state.clone();
                 }
                 state
+            };
+
+            let handle_training = |action: TrainingCommand,
+                                   capture: &mut TrainingCaptureSession,
+                                   models: &mut PersonalModels,
+                                   tracking_models_dir: &PathBuf,
+                                   dataset_dir: &PathBuf,
+                                   shared: &Arc<StdMutex<SharedRenderState>>,
+                                   portal_telemetry: &Arc<PortalCameraTelemetry>,
+                                   metrics: &Arc<RenderMetrics>,
+                                   training_state: &Arc<StdMutex<TrainingState>>|
+             -> TrainingState {
+                match action {
+                    TrainingCommand::StartCapture => {
+                        capture.start();
+                        portal_telemetry.set_frame_capture_enabled(true);
+                    }
+                    TrainingCommand::SetRecording(rec) => {
+                        capture.set_recording(rec);
+                    }
+                    TrainingCommand::Next => {
+                        capture.next();
+                    }
+                    TrainingCommand::Back => {
+                        capture.back();
+                    }
+                    TrainingCommand::Redo => {
+                        capture.redo_current();
+                        let _ = capture.dataset.save(dataset_dir);
+                    }
+                    TrainingCommand::CancelCapture => {
+                        capture.active = false;
+                        capture.recording = false;
+                        let _ = capture.dataset.save(dataset_dir);
+                        portal_telemetry.set_frame_capture_enabled(models.has_any());
+                    }
+                    TrainingCommand::ExtractDataset { reply } => {
+                        capture.active = false;
+                        capture.recording = false;
+                        let _ = reply.send(capture.dataset.clone());
+                    }
+                    TrainingCommand::ApplyTrainedModels(new_models) => {
+                        *models = new_models;
+                        metrics
+                            .eyes_model_loaded
+                            .store(models.eyes.is_some(), Ordering::Relaxed);
+                        metrics
+                            .tongue_model_loaded
+                            .store(models.tongue.is_some(), Ordering::Relaxed);
+                        portal_telemetry.set_frame_capture_enabled(models.has_any());
+                        tracing::info!(
+                            eyes = models.eyes.is_some(),
+                            tongue = models.tongue.is_some(),
+                            "hot-reloaded personal neural tracking models"
+                        );
+                        if let Ok(mut ts) = training_state.lock() {
+                            ts.trained_models = models.summaries();
+                            return ts.clone();
+                        }
+                    }
+                    TrainingCommand::ResetModels => {
+                        capture.active = false;
+                        capture.recording = false;
+                        capture.dataset.samples.clear();
+                        let _ = std::fs::remove_file(dataset_dir.join("dataset.json"));
+                        let _ = std::fs::remove_file(tracking_models_dir.join("eyes.onnx"));
+                        let _ = std::fs::remove_file(tracking_models_dir.join("eyes.wtm.json"));
+                        let _ = std::fs::remove_file(tracking_models_dir.join("tongue.onnx"));
+                        let _ = std::fs::remove_file(tracking_models_dir.join("tongue.wtm.json"));
+                        *models = PersonalModels::default();
+                        metrics.eyes_model_loaded.store(false, Ordering::Relaxed);
+                        metrics.tongue_model_loaded.store(false, Ordering::Relaxed);
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.training_capture_active = false;
+                        }
+                        portal_telemetry.set_frame_capture_enabled(false);
+                    }
+                }
+                let st = capture.build_state(models, None);
+                if let Ok(mut ts) = training_state.lock() {
+                    if ts.phase != "training" {
+                        *ts = st.clone();
+                    }
+                }
+                st
             };
 
             loop {
@@ -929,7 +1209,10 @@ fn spawn_render_thread(
                             let res = render_once(
                                 &mut engine,
                                 &mut combiner,
+                                &mut training_capture,
+                                &personal_models,
                                 &calibration_file,
+                                &dataset_dir,
                                 &shared,
                                 &exchange,
                                 &mic_meter,
@@ -937,6 +1220,7 @@ fn spawn_render_thread(
                                 &portal_telemetry,
                                 &metrics,
                                 &calibration_state,
+                                &training_state,
                                 start.elapsed().as_secs_f32(),
                                 1.0 / 30.0,
                             )
@@ -958,6 +1242,20 @@ fn spawn_render_thread(
                             );
                             let _ = reply.send(st);
                         }
+                        RenderCommand::Training { action, reply } => {
+                            let st = handle_training(
+                                action,
+                                &mut training_capture,
+                                &mut personal_models,
+                                &tracking_models_dir,
+                                &dataset_dir,
+                                &shared,
+                                &portal_telemetry,
+                                &metrics,
+                                &training_state,
+                            );
+                            let _ = reply.send(st);
+                        }
                         RenderCommand::Recalibrate => {
                             combiner.recalibrate();
                         }
@@ -968,6 +1266,7 @@ fn spawn_render_thread(
                 let (should_render, fps) = {
                     let guard = shared.lock().expect("render state lock");
                     let active = guard.calibration_active
+                        || guard.training_capture_active
                         || (guard.camera_enabled
                             && (guard.camera_streaming || !guard.camera_config.lazy_render));
                     (active || !rendered_initial, guard.camera_config.fps.clamp(5, 120))
@@ -988,7 +1287,10 @@ fn spawn_render_thread(
                                 let res = render_once(
                                     &mut engine,
                                     &mut combiner,
+                                    &mut training_capture,
+                                    &personal_models,
                                     &calibration_file,
+                                    &dataset_dir,
                                     &shared,
                                     &exchange,
                                     &mic_meter,
@@ -996,6 +1298,7 @@ fn spawn_render_thread(
                                     &portal_telemetry,
                                     &metrics,
                                     &calibration_state,
+                                    &training_state,
                                     start.elapsed().as_secs_f32(),
                                     1.0 / 30.0,
                                 )
@@ -1014,6 +1317,20 @@ fn spawn_render_thread(
                                     &portal_telemetry,
                                     &metrics,
                                     &calibration_state,
+                                );
+                                let _ = reply.send(st);
+                            }
+                            RenderCommand::Training { action, reply } => {
+                                let st = handle_training(
+                                    action,
+                                    &mut training_capture,
+                                    &mut personal_models,
+                                    &tracking_models_dir,
+                                    &dataset_dir,
+                                    &shared,
+                                    &portal_telemetry,
+                                    &metrics,
+                                    &training_state,
                                 );
                                 let _ = reply.send(st);
                             }
@@ -1038,7 +1355,10 @@ fn spawn_render_thread(
                 if let Err(err) = render_once(
                     &mut engine,
                     &mut combiner,
+                    &mut training_capture,
+                    &personal_models,
                     &calibration_file,
+                    &dataset_dir,
                     &shared,
                     &exchange,
                     &mic_meter,
@@ -1046,6 +1366,7 @@ fn spawn_render_thread(
                     &portal_telemetry,
                     &metrics,
                     &calibration_state,
+                    &training_state,
                     start.elapsed().as_secs_f32(),
                     dt,
                 ) {
@@ -1080,7 +1401,10 @@ fn spawn_render_thread(
 fn render_once(
     engine: &mut RenderEngine,
     combiner: &mut TrackingCombiner,
+    training_capture: &mut TrainingCaptureSession,
+    personal_models: &PersonalModels,
     calibration_file: &PathBuf,
+    dataset_dir: &PathBuf,
     shared: &Arc<StdMutex<SharedRenderState>>,
     exchange: &Arc<FrameExchange>,
     mic_meter: &Arc<MicMeter>,
@@ -1088,10 +1412,11 @@ fn render_once(
     portal_telemetry: &Arc<PortalCameraTelemetry>,
     metrics: &Arc<RenderMetrics>,
     calibration_state: &Arc<StdMutex<CalibrationState>>,
+    training_state: &Arc<StdMutex<TrainingState>>,
     time_sec: f32,
     dt: f32,
 ) -> Result<()> {
-    let (cam_cfg, track_cfg, pose, manual_expressions, cal_active) = {
+    let (cam_cfg, track_cfg, pose, manual_expressions, cal_active, train_cap_active) = {
         let guard = shared.lock().expect("render state lock");
         (
             guard.camera_config.clone(),
@@ -1099,16 +1424,33 @@ fn render_once(
             guard.pose.clone(),
             guard.manual_expressions.clone(),
             guard.calibration_active,
+            guard.training_capture_active,
         )
     };
 
-    let show_debug = track_cfg.debug_overlay || cal_active;
-    let face_sample = portal_telemetry.sample();
-    let debug_frame = if show_debug {
-        portal_telemetry.debug_frame()
+    let show_debug = track_cfg.debug_overlay || cal_active || train_cap_active;
+    let mut face_sample = portal_telemetry.sample();
+    let latest_frame = if show_debug || train_cap_active || personal_models.has_any() {
+        portal_telemetry.latest_frame()
     } else {
         None
     };
+
+    if training_capture.active {
+        let emote_completed = training_capture.tick(dt, latest_frame.as_deref(), &face_sample);
+        if emote_completed {
+            let _ = training_capture.dataset.save(dataset_dir);
+        }
+        if let Ok(mut ts) = training_state.lock() {
+            if ts.phase != "training" {
+                *ts = training_capture.build_state(personal_models, None);
+            }
+        }
+    } else if personal_models.has_any() {
+        if let Some(ref frame) = latest_frame {
+            personal_models.apply_to_sample(frame, &mut face_sample);
+        }
+    }
 
     if combiner.is_calibrating() {
         if let Some(saved_profile) = combiner.tick_calibration(dt, &face_sample) {
@@ -1121,7 +1463,7 @@ fn render_once(
             if let Ok(mut guard) = shared.lock() {
                 guard.calibration_active = false;
             }
-            portal_telemetry.set_debug_enabled(track_cfg.debug_overlay);
+            portal_telemetry.set_debug_enabled(track_cfg.debug_overlay || train_cap_active);
         }
         if let Ok(mut cs) = calibration_state.lock() {
             *cs = combiner.calibration_state();
@@ -1151,7 +1493,7 @@ fn render_once(
     if show_debug {
         waytuber_render::debug_overlay::draw_debug_overlay(
             engine.last_frame_mut(),
-            debug_frame.as_ref(),
+            latest_frame.as_deref(),
             &face_sample,
             tracking,
         );
@@ -1347,6 +1689,83 @@ impl WaytuberDbus {
 
     async fn get_calibration_state(&self) -> fdo::Result<String> {
         let st = self.controller.calibration_state();
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn start_training_capture(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .start_training_capture()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn training_set_recording(&self, recording: bool) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .training_set_recording(recording)
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn training_next(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .training_next()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn training_back(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .training_back()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn training_redo(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .training_redo()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn start_training_run(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .start_training_run()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn cancel_training(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .cancel_training()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn reset_trained_models(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .reset_trained_models()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn get_training_state(&self) -> fdo::Result<String> {
+        let st = self.controller.training_state();
         serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 

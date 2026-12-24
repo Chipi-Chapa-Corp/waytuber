@@ -17,9 +17,10 @@ use waytuber_core::FaceTrackingSample;
 pub struct PortalCameraTelemetry {
     active: AtomicBool,
     debug_enabled: AtomicBool,
+    frame_capture_enabled: AtomicBool,
     sample: Mutex<FaceTrackingSample>,
     active_device: Mutex<Option<String>>,
-    debug_frame: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    debug_frame: Mutex<Option<Arc<(u32, u32, Vec<u8>)>>>,
 }
 
 impl PortalCameraTelemetry {
@@ -27,6 +28,7 @@ impl PortalCameraTelemetry {
         Self {
             active: AtomicBool::new(false),
             debug_enabled: AtomicBool::new(false),
+            frame_capture_enabled: AtomicBool::new(false),
             sample: Mutex::new(FaceTrackingSample::default()),
             active_device: Mutex::new(None),
             debug_frame: Mutex::new(None),
@@ -43,7 +45,16 @@ impl PortalCameraTelemetry {
 
     pub fn set_debug_enabled(&self, enabled: bool) {
         self.debug_enabled.store(enabled, Ordering::Relaxed);
-        if !enabled {
+        if !enabled && !self.frame_capture_enabled.load(Ordering::Relaxed) {
+            if let Ok(mut guard) = self.debug_frame.lock() {
+                *guard = None;
+            }
+        }
+    }
+
+    pub fn set_frame_capture_enabled(&self, enabled: bool) {
+        self.frame_capture_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled && !self.debug_enabled.load(Ordering::Relaxed) {
             if let Ok(mut guard) = self.debug_frame.lock() {
                 *guard = None;
             }
@@ -54,15 +65,24 @@ impl PortalCameraTelemetry {
         self.debug_enabled.load(Ordering::Relaxed)
     }
 
+    pub fn wants_frame(&self) -> bool {
+        self.debug_enabled.load(Ordering::Relaxed)
+            || self.frame_capture_enabled.load(Ordering::Relaxed)
+    }
+
     pub fn active_device(&self) -> Option<String> {
         self.active_device.lock().ok().and_then(|g| g.clone())
     }
 
-    pub fn debug_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+    pub fn latest_frame(&self) -> Option<Arc<(u32, u32, Vec<u8>)>> {
+        self.debug_frame.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn debug_frame(&self) -> Option<Arc<(u32, u32, Vec<u8>)>> {
         if !self.debug_enabled() {
             return None;
         }
-        self.debug_frame.lock().ok().and_then(|g| g.clone())
+        self.latest_frame()
     }
 
     pub fn sample(&self) -> FaceTrackingSample {
@@ -83,7 +103,7 @@ impl PortalCameraTelemetry {
 
     fn update_debug_frame(&self, w: u32, h: u32, rgb: Vec<u8>) {
         if let Ok(mut guard) = self.debug_frame.try_lock() {
-            *guard = Some((w, h, rgb));
+            *guard = Some(Arc::new((w, h, rgb)));
         }
     }
 }
@@ -267,7 +287,7 @@ fn run_face_tracker_worker(slot: Arc<LatestFrameSlot>, telemetry: Arc<PortalCame
 
     while let Some((w, h, rgb)) = slot.take() {
         let debug_on = telemetry.debug_enabled();
-        if debug_on {
+        if telemetry.wants_frame() {
             telemetry.update_debug_frame(w, h, rgb.clone());
         }
         let flags: u32 = if debug_on { 1 } else { 0 };

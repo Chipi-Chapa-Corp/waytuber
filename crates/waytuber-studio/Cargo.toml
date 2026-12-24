@@ -1,0 +1,16 @@
+[package]
+name = "waytuber-studio"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1.0"
+gtk4 = { version = "0.9", features = ["v4_12"] }
+libadwaita = { version = "0.7", features = ["v1_5"] }
+pipewire = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.55", features = ["rt-multi-thread", "sync", "time"] }
+waytuber-core = { path = "../waytuber-core" }
+zbus = { version = "6.8", default-features = false, features = ["tokio", "proxy"] }

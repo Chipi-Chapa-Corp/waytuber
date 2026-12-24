@@ -10,6 +10,8 @@ pub struct AppPaths {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub models_dir: PathBuf,
+    pub tracking_models_dir: PathBuf,
+    pub dataset_dir: PathBuf,
     pub config_file: PathBuf,
     pub calibration_file: PathBuf,
 }
@@ -21,12 +23,16 @@ impl AppPaths {
         let config_dir = project.config_dir().to_path_buf();
         let data_dir = project.data_dir().to_path_buf();
         let models_dir = data_dir.join("models");
+        let tracking_models_dir = data_dir.join("tracking");
+        let dataset_dir = data_dir.join("dataset");
         let config_file = config_dir.join("config.toml");
         let calibration_file = config_dir.join("calibration.json");
         Ok(Self {
             config_dir,
             data_dir,
             models_dir,
+            tracking_models_dir,
+            dataset_dir,
             config_file,
             calibration_file,
         })
@@ -37,6 +43,10 @@ impl AppPaths {
             .with_context(|| format!("creating config dir {}", self.config_dir.display()))?;
         fs::create_dir_all(&self.models_dir)
             .with_context(|| format!("creating models dir {}", self.models_dir.display()))?;
+        fs::create_dir_all(&self.tracking_models_dir)
+            .with_context(|| format!("creating tracking dir {}", self.tracking_models_dir.display()))?;
+        fs::create_dir_all(&self.dataset_dir)
+            .with_context(|| format!("creating dataset dir {}", self.dataset_dir.display()))?;
         Ok(())
     }
 }

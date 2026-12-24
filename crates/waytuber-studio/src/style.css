@@ -1,0 +1,201 @@
+window {
+    background-color: #19171a;
+    color: #f4f0ef;
+}
+
+headerbar {
+    background-color: #19171a;
+    box-shadow: none;
+    border-bottom: 1px solid alpha(#f4f0ef, 0.06);
+}
+
+.studio-stage {
+    background-color: #0e1016;
+    border-radius: 24px;
+    border: 1px solid alpha(#f4f0ef, 0.08);
+}
+
+.studio-card {
+    background-color: #232024;
+    border-radius: 24px;
+    border: 1px solid alpha(#f4f0ef, 0.07);
+    padding: 20px;
+}
+
+.step-title {
+    font-size: 24px;
+    font-weight: 700;
+    color: #f4f0ef;
+}
+
+.step-subtitle {
+    font-size: 14px;
+    color: #c4bcbd;
+}
+
+.step-badge {
+    background-color: #322f33;
+    color: #c4bcbd;
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-weight: 600;
+    font-size: 13px;
+}
+
+.status-pill {
+    background-color: alpha(#211f22, 0.88);
+    color: #f4f0ef;
+    border-radius: 999px;
+    padding: 6px 14px;
+    font-weight: 600;
+    font-size: 13px;
+    border: 1px solid alpha(#f4f0ef, 0.08);
+}
+
+.status-pill-rec {
+    background-color: #582f34;
+    color: #fadfe2;
+    border: 1px solid alpha(#eba8ad, 0.45);
+}
+
+.status-pill-ok {
+    background-color: #2a3922;
+    color: #d6ecc0;
+    border: 1px solid alpha(#c4d7a4, 0.4);
+}
+
+.check-row {
+    background-color: #322f33;
+    border-radius: 16px;
+    padding: 12px 16px;
+    font-size: 15px;
+    font-weight: 500;
+    color: #f4f0ef;
+}
+
+.check-row-done {
+    background-color: #593e3e;
+    color: #faece9;
+    font-weight: 600;
+}
+
+.check-dot {
+    min-width: 22px;
+    min-height: 22px;
+    border-radius: 11px;
+    border: 2px solid alpha(#c4bcbd, 0.45);
+}
+
+.check-dot-done {
+    background-color: #efd2cc;
+    color: #3d2120;
+    border: none;
+    font-weight: 700;
+}
+
+.emote-row {
+    background-color: #2d2a2e;
+    border-radius: 14px;
+    padding: 9px 14px;
+    font-size: 14px;
+    color: #c4bcbd;
+}
+
+.emote-row-active {
+    background-color: #453538;
+    color: #faece9;
+    font-weight: 600;
+    border: 1px solid alpha(#efd2cc, 0.35);
+}
+
+.emote-row-done {
+    background-color: #293326;
+    color: #d6ecc0;
+}
+
+button.primary-pill {
+    background-color: #efd2cc;
+    color: #3d2120;
+    border-radius: 999px;
+    padding: 10px 22px;
+    font-weight: 700;
+    font-size: 15px;
+    border: none;
+}
+
+button.primary-pill:hover {
+    background-color: #f6dfd9;
+}
+
+button.tonal-pill {
+    background-color: #353137;
+    color: #f4f0ef;
+    border-radius: 999px;
+    padding: 10px 18px;
+    font-weight: 600;
+    font-size: 14px;
+    border: none;
+}
+
+button.tonal-pill:hover {
+    background-color: #443f46;
+}
+
+button.danger-pill {
+    background-color: #582f34;
+    color: #fadfe2;
+    border-radius: 999px;
+    padding: 10px 20px;
+    font-weight: 700;
+    font-size: 15px;
+    border: none;
+}
+
+button.danger-pill:hover {
+    background-color: #6b3940;
+}
+
+progressbar trough {
+    min-width: 48px;
+    min-height: 8px;
+    border-radius: 4px;
+    background-color: #3a363c;
+}
+
+progressbar progress {
+    min-height: 8px;
+    border-radius: 4px;
+    background-color: #efd2cc;
+}
+
+.segment-bar trough {
+    min-width: 16px;
+    min-height: 6px;
+    border-radius: 3px;
+}
+
+.segment-bar progress {
+    min-height: 6px;
+    border-radius: 3px;
+}
+
+.segment-done progress {
+    background-color: #c4d7a4;
+}
+
+.metric-card {
+    background-color: #2c282d;
+    border-radius: 16px;
+    padding: 12px 16px;
+}
+
+.metric-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: #f4f0ef;
+}
+
+.metric-detail {
+    font-size: 13px;
+    color: #c4bcbd;
+}
