@@ -76,18 +76,17 @@ struct SharedUiState {
     models: Vec<ModelEntry>,
     calibration: CalibrationState,
     training: TrainingState,
-    syncing_settings: bool,
 }
 
 fn build_ui(app: &adw::Application, initial_tab: &str) {
     let (client, resp_rx) = DaemonClient::spawn();
     let preview = Rc::new(RefCell::new(PreviewReceiver::start()));
+    let syncing_settings = Rc::new(Cell::new(false));
     let state = Rc::new(RefCell::new(SharedUiState {
         status: None,
         models: Vec::new(),
         calibration: CalibrationState::default(),
         training: TrainingState::default(),
-        syncing_settings: false,
     }));
 
     let stack = adw::ViewStack::new();
@@ -582,13 +581,13 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
     // Settings handlers
     let send_camera_cfg = {
         let client = client.clone();
-        let state = state.clone();
+        let syncing = syncing_settings.clone();
         let res_row = res_row.clone();
         let fps_row = fps_row.clone();
         let bg_row = bg_row.clone();
         let lazy_row = lazy_row.clone();
         Rc::new(move || {
-            if state.borrow().syncing_settings {
+            if syncing.get() {
                 return;
             }
             let (width, height) = match res_row.selected() {
@@ -615,9 +614,9 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
 
     {
         let client = client.clone();
-        let state = state.clone();
+        let syncing = syncing_settings.clone();
         cam_enabled_row.connect_active_notify(move |r| {
-            if !state.borrow().syncing_settings {
+            if !syncing.get() {
                 client.send(DaemonRequest::SetCameraEnabled(r.is_active()));
             }
         });
@@ -641,12 +640,13 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
 
     {
         let client = client.clone();
+        let syncing = syncing_settings.clone();
         let state = state.clone();
         model_row.connect_selected_notify(move |r| {
-            let st = state.borrow();
-            if st.syncing_settings {
+            if syncing.get() {
                 return;
             }
+            let st = state.borrow();
             if let Some(m) = st.models.get(r.selected() as usize) {
                 client.send(DaemonRequest::LoadModel(m.source.clone()));
             }
@@ -659,6 +659,7 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
 
     let send_tracking = {
         let client = client.clone();
+        let syncing = syncing_settings.clone();
         let state = state.clone();
         let face_row = face_row.clone();
         let mic_row = mic_row.clone();
@@ -666,10 +667,10 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
         let vmc_row = vmc_row.clone();
         let idle_row = idle_row.clone();
         Rc::new(move || {
-            let st = state.borrow();
-            if st.syncing_settings {
+            if syncing.get() {
                 return;
             }
+            let st = state.borrow();
             let base = st
                 .status
                 .as_ref()
@@ -710,18 +711,18 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
     }
     {
         let client = client.clone();
-        let state = state.clone();
+        let syncing = syncing_settings.clone();
         cam_dev_row.connect_apply(move |r| {
-            if !state.borrow().syncing_settings {
+            if !syncing.get() {
                 client.send(DaemonRequest::SetTrackingCamera(r.text().to_string()));
             }
         });
     }
     {
         let client = client.clone();
-        let state = state.clone();
+        let syncing = syncing_settings.clone();
         debug_row.connect_active_notify(move |r| {
-            if !state.borrow().syncing_settings {
+            if !syncing.get() {
                 client.send(DaemonRequest::SetDebugOverlay(r.is_active()));
             }
         });
@@ -729,14 +730,15 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
 
     let send_pose = {
         let client = client.clone();
+        let syncing = syncing_settings.clone();
         let state = state.clone();
         let zoom_row = zoom_row.clone();
         let freeze_row = freeze_row.clone();
         Rc::new(move || {
-            let st = state.borrow();
-            if st.syncing_settings {
+            if syncing.get() {
                 return;
             }
+            let st = state.borrow();
             let mut pose = st
                 .status
                 .as_ref()
@@ -816,6 +818,7 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
     let poll_tick = Rc::new(Cell::new(0u32));
     {
         let client = client.clone();
+        let syncing = syncing_settings.clone();
         let resp_rx = resp_rx.clone();
         let state = state.clone();
         let conn_badge = conn_badge.clone();
@@ -923,10 +926,18 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
             }
 
             if got_update {
-                let mut st = state.borrow_mut();
+                let (cal_snap, tr_snap, status_snap, models_snap) = {
+                    let st = state.borrow();
+                    (
+                        st.calibration.clone(),
+                        st.training.clone(),
+                        st.status.clone(),
+                        st.models.clone(),
+                    )
+                };
                 render_calibration_ui(
-                    &st.calibration,
-                    st.status.as_ref(),
+                    &cal_snap,
+                    status_snap.as_ref(),
                     &cal_status_pill,
                     &cal_segments,
                     &cal_title,
@@ -939,7 +950,7 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
                     &cal_next_btn,
                 );
                 render_training_ui(
-                    &st.training,
+                    &tr_snap,
                     &tr_status_pill,
                     &tr_title,
                     &tr_badge,
@@ -956,12 +967,11 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
                     &tr_cancel_btn,
                     &tr_reset_btn,
                 );
-                if let Some(status) = st.status.clone() {
-                    let models_clone = st.models.clone();
-                    st.syncing_settings = true;
+                if let Some(ref status) = status_snap {
+                    syncing.set(true);
                     sync_settings_ui(
-                        &status,
-                        &models_clone,
+                        status,
+                        &models_snap,
                         models_updated,
                         &cam_enabled_row,
                         &res_row,
@@ -982,7 +992,7 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
                         &cal_status_row,
                         &nn_status_row,
                     );
-                    st.syncing_settings = false;
+                    syncing.set(false);
                 }
             }
 
