@@ -11,6 +11,7 @@ pub struct AppPaths {
     pub data_dir: PathBuf,
     pub models_dir: PathBuf,
     pub config_file: PathBuf,
+    pub calibration_file: PathBuf,
 }
 
 impl AppPaths {
@@ -21,11 +22,13 @@ impl AppPaths {
         let data_dir = project.data_dir().to_path_buf();
         let models_dir = data_dir.join("models");
         let config_file = config_dir.join("config.toml");
+        let calibration_file = config_dir.join("calibration.json");
         Ok(Self {
             config_dir,
             data_dir,
             models_dir,
             config_file,
+            calibration_file,
         })
     }
 

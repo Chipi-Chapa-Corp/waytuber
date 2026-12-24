@@ -8,9 +8,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 use waytuber_core::{
-    AppPaths, CameraConfig, ColorRgba, DaemonEvent, DaemonStatus, ModelEntry, PortalCapabilities,
-    PoseOverride, TrackingConfig, TrackingStatus, WaytuberConfig, discover_models,
-    resolve_model_spec,
+    AppPaths, CalibrationState, CameraConfig, ColorRgba, DaemonEvent, DaemonStatus, ModelEntry,
+    PortalCapabilities, PoseOverride, TrackingConfig, TrackingStatus, WaytuberConfig,
+    discover_models, resolve_model_spec,
 };
 use waytuber_pipewire::{
     FrameExchange, MicMeter, MicMonitorHandle, PortalCameraHandle, PortalCameraTelemetry,
@@ -20,10 +20,21 @@ use waytuber_portals::{
     SHORTCUT_CYCLE_EXPRESSION, SHORTCUT_RESET_POSE, SHORTCUT_TOGGLE_CAMERA, SHORTCUT_TOGGLE_MIC,
 };
 use waytuber_render::RenderEngine;
-use waytuber_tracking::{ExternalTrackingInput, TrackingCombiner, VmcReceiver, VmcState};
+use waytuber_tracking::{
+    CalibrationProfile, ExternalTrackingInput, TrackingCombiner, VmcReceiver, VmcState,
+};
 use zbus::fdo;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
+
+enum CalibrationCommand {
+    Start,
+    Next,
+    Back,
+    Skip,
+    Cancel,
+    Reset,
+}
 
 enum RenderCommand {
     LoadModel {
@@ -33,6 +44,10 @@ enum RenderCommand {
     Snapshot {
         path: PathBuf,
         reply: std::sync::mpsc::Sender<Result<String>>,
+    },
+    Calibration {
+        action: CalibrationCommand,
+        reply: std::sync::mpsc::Sender<CalibrationState>,
     },
     Recalibrate,
     Shutdown,
@@ -45,12 +60,14 @@ struct SharedRenderState {
     manual_expressions: BTreeMap<String, f32>,
     camera_enabled: bool,
     camera_streaming: bool,
+    calibration_active: bool,
 }
 
 struct RenderMetrics {
     fps_bits: AtomicU32,
     frames_rendered: AtomicU64,
     talking: AtomicBool,
+    calibrated: AtomicBool,
 }
 
 impl RenderMetrics {
@@ -59,6 +76,7 @@ impl RenderMetrics {
             fps_bits: AtomicU32::new(0.0f32.to_bits()),
             frames_rendered: AtomicU64::new(0),
             talking: AtomicBool::new(false),
+            calibrated: AtomicBool::new(false),
         }
     }
 }
@@ -87,6 +105,7 @@ pub struct DaemonController {
     vmc_state: VmcState,
     portal_cam_telemetry: Arc<PortalCameraTelemetry>,
     metrics: Arc<RenderMetrics>,
+    calibration_state: Arc<StdMutex<CalibrationState>>,
     event_tx: mpsc::UnboundedSender<DaemonEvent>,
     shutdown_tx: mpsc::UnboundedSender<()>,
 }
@@ -117,6 +136,7 @@ impl DaemonController {
         let portal_cam_telemetry = Arc::new(PortalCameraTelemetry::new());
         portal_cam_telemetry.set_debug_enabled(config.tracking.debug_overlay);
         let metrics = Arc::new(RenderMetrics::new());
+        let calibration_state = Arc::new(StdMutex::new(CalibrationState::default()));
 
         let render_state = Arc::new(StdMutex::new(SharedRenderState {
             camera_config: config.camera.clone(),
@@ -125,12 +145,14 @@ impl DaemonController {
             manual_expressions: BTreeMap::new(),
             camera_enabled: config.camera.auto_start,
             camera_streaming: false,
+            calibration_active: false,
         }));
 
         let (render_tx, render_rx) = std::sync::mpsc::channel::<RenderCommand>();
         let render_thread = spawn_render_thread(
             config.camera.width,
             config.camera.height,
+            paths.calibration_file.clone(),
             render_state.clone(),
             render_rx,
             exchange.clone(),
@@ -138,6 +160,7 @@ impl DaemonController {
             vmc_state.clone(),
             portal_cam_telemetry.clone(),
             metrics.clone(),
+            calibration_state.clone(),
         )?;
 
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -231,6 +254,7 @@ impl DaemonController {
             vmc_state,
             portal_cam_telemetry,
             metrics,
+            calibration_state,
             event_tx,
             shutdown_tx,
         };
@@ -283,6 +307,7 @@ impl DaemonController {
                 camera_portal_active: self.portal_cam_telemetry.is_active(),
                 face_detected: self.portal_cam_telemetry.face_detected(),
                 active_camera_device: self.portal_cam_telemetry.active_device(),
+                calibrated: self.metrics.calibrated.load(Ordering::Relaxed),
                 talking: self.metrics.talking.load(Ordering::Relaxed),
             },
             portals: inner.portals.clone(),
@@ -592,6 +617,91 @@ impl DaemonController {
         self.set_pose(PoseOverride::default()).await
     }
 
+    async fn send_calibration_cmd(&self, action: CalibrationCommand) -> Result<CalibrationState> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.render_tx
+            .send(RenderCommand::Calibration {
+                action,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("render thread disconnected"))?;
+        tokio::task::spawn_blocking(move || reply_rx.recv())
+            .await
+            .context("joining calibration command")?
+            .context("receiving calibration state")
+    }
+
+    pub async fn start_calibration(&self) -> Result<CalibrationState> {
+        let (need_camera, need_face, track_cfg) = {
+            let inner = self.inner.lock().await;
+            (
+                inner.camera.is_none(),
+                !inner.config.tracking.camera_portal_enabled,
+                inner.config.tracking.clone(),
+            )
+        };
+        if need_camera {
+            let _ = self.set_camera_enabled(true).await;
+        }
+        if need_face {
+            let mut next_cfg = track_cfg;
+            next_cfg.camera_portal_enabled = true;
+            let _ = self.configure_tracking(next_cfg).await;
+        }
+        if let Ok(mut rs) = self.render_state.lock() {
+            rs.calibration_active = true;
+        }
+        self.portal_cam_telemetry.set_debug_enabled(true);
+        self.send_calibration_cmd(CalibrationCommand::Start).await
+    }
+
+    pub async fn calibration_next(&self) -> Result<CalibrationState> {
+        let st = self.send_calibration_cmd(CalibrationCommand::Next).await?;
+        if !st.active {
+            self.finish_calibration_flags().await;
+        }
+        Ok(st)
+    }
+
+    pub async fn calibration_back(&self) -> Result<CalibrationState> {
+        self.send_calibration_cmd(CalibrationCommand::Back).await
+    }
+
+    pub async fn calibration_skip(&self) -> Result<CalibrationState> {
+        let st = self.send_calibration_cmd(CalibrationCommand::Skip).await?;
+        if !st.active {
+            self.finish_calibration_flags().await;
+        }
+        Ok(st)
+    }
+
+    pub async fn cancel_calibration(&self) -> Result<CalibrationState> {
+        let st = self.send_calibration_cmd(CalibrationCommand::Cancel).await?;
+        self.finish_calibration_flags().await;
+        Ok(st)
+    }
+
+    pub async fn reset_calibration(&self) -> Result<CalibrationState> {
+        let st = self.send_calibration_cmd(CalibrationCommand::Reset).await?;
+        self.finish_calibration_flags().await;
+        Ok(st)
+    }
+
+    pub fn calibration_state(&self) -> CalibrationState {
+        self.calibration_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    async fn finish_calibration_flags(&self) {
+        let debug_overlay = self.inner.lock().await.config.tracking.debug_overlay;
+        if let Ok(mut rs) = self.render_state.lock() {
+            rs.calibration_active = false;
+        }
+        self.portal_cam_telemetry.set_debug_enabled(debug_overlay);
+    }
+
     pub async fn try_hotplug_camera(&self) {
         let (want, preferred) = {
             let mut inner = self.inner.lock().await;
@@ -727,6 +837,7 @@ impl DaemonController {
 fn spawn_render_thread(
     init_w: u32,
     init_h: u32,
+    calibration_file: PathBuf,
     shared: Arc<StdMutex<SharedRenderState>>,
     rx: std::sync::mpsc::Receiver<RenderCommand>,
     exchange: Arc<FrameExchange>,
@@ -734,17 +845,75 @@ fn spawn_render_thread(
     vmc_state: VmcState,
     portal_telemetry: Arc<PortalCameraTelemetry>,
     metrics: Arc<RenderMetrics>,
+    calibration_state: Arc<StdMutex<CalibrationState>>,
 ) -> Result<JoinHandle<()>> {
     let handle = thread::Builder::new()
         .name("waytuber-render".to_string())
         .spawn(move || {
             let mut engine = RenderEngine::new(init_w, init_h);
             let mut combiner = TrackingCombiner::new();
+            match CalibrationProfile::load(&calibration_file) {
+                Ok(profile) => {
+                    metrics
+                        .calibrated
+                        .store(profile.calibrated, Ordering::Relaxed);
+                    combiner.set_profile(profile);
+                }
+                Err(err) => {
+                    tracing::warn!("could not load calibration profile: {err:#}");
+                }
+            }
+            if let Ok(mut cs) = calibration_state.lock() {
+                *cs = combiner.calibration_state();
+            }
             let start = Instant::now();
             let mut last_tick = Instant::now();
             let mut fps_window_start = Instant::now();
             let mut fps_window_frames = 0u32;
             let mut rendered_initial = false;
+
+            let handle_calibration = |action: CalibrationCommand,
+                                      combiner: &mut TrackingCombiner,
+                                      calibration_file: &PathBuf,
+                                      shared: &Arc<StdMutex<SharedRenderState>>,
+                                      portal_telemetry: &Arc<PortalCameraTelemetry>,
+                                      metrics: &Arc<RenderMetrics>,
+                                      calibration_state: &Arc<StdMutex<CalibrationState>>|
+             -> CalibrationState {
+                let (state, saved) = match action {
+                    CalibrationCommand::Start => (combiner.start_calibration(), None),
+                    CalibrationCommand::Next => combiner.calibration_next(),
+                    CalibrationCommand::Back => (combiner.calibration_back(), None),
+                    CalibrationCommand::Skip => combiner.calibration_skip(),
+                    CalibrationCommand::Cancel => (combiner.cancel_calibration(), None),
+                    CalibrationCommand::Reset => {
+                        let _ = std::fs::remove_file(calibration_file);
+                        metrics.calibrated.store(false, Ordering::Relaxed);
+                        (combiner.reset_calibration(), None)
+                    }
+                };
+                if let Some(profile) = saved {
+                    if let Err(err) = profile.save(calibration_file) {
+                        tracing::error!("failed to save calibration profile: {err:#}");
+                    } else {
+                        tracing::info!(path = %calibration_file.display(), "saved personal calibration profile");
+                    }
+                    metrics.calibrated.store(true, Ordering::Relaxed);
+                }
+                if !state.active {
+                    let debug_pref = if let Ok(mut guard) = shared.lock() {
+                        guard.calibration_active = false;
+                        guard.tracking_config.debug_overlay
+                    } else {
+                        false
+                    };
+                    portal_telemetry.set_debug_enabled(debug_pref);
+                }
+                if let Ok(mut cs) = calibration_state.lock() {
+                    *cs = state.clone();
+                }
+                state
+            };
 
             loop {
                 while let Ok(cmd) = rx.try_recv() {
@@ -760,12 +929,14 @@ fn spawn_render_thread(
                             let res = render_once(
                                 &mut engine,
                                 &mut combiner,
+                                &calibration_file,
                                 &shared,
                                 &exchange,
                                 &mic_meter,
                                 &vmc_state,
                                 &portal_telemetry,
                                 &metrics,
+                                &calibration_state,
                                 start.elapsed().as_secs_f32(),
                                 1.0 / 30.0,
                             )
@@ -774,6 +945,18 @@ fn spawn_render_thread(
                                 Ok(path.to_string_lossy().into_owned())
                             });
                             let _ = reply.send(res);
+                        }
+                        RenderCommand::Calibration { action, reply } => {
+                            let st = handle_calibration(
+                                action,
+                                &mut combiner,
+                                &calibration_file,
+                                &shared,
+                                &portal_telemetry,
+                                &metrics,
+                                &calibration_state,
+                            );
+                            let _ = reply.send(st);
                         }
                         RenderCommand::Recalibrate => {
                             combiner.recalibrate();
@@ -784,8 +967,9 @@ fn spawn_render_thread(
 
                 let (should_render, fps) = {
                     let guard = shared.lock().expect("render state lock");
-                    let active = guard.camera_enabled
-                        && (guard.camera_streaming || !guard.camera_config.lazy_render);
+                    let active = guard.calibration_active
+                        || (guard.camera_enabled
+                            && (guard.camera_streaming || !guard.camera_config.lazy_render));
                     (active || !rendered_initial, guard.camera_config.fps.clamp(5, 120))
                 };
 
@@ -804,12 +988,14 @@ fn spawn_render_thread(
                                 let res = render_once(
                                     &mut engine,
                                     &mut combiner,
+                                    &calibration_file,
                                     &shared,
                                     &exchange,
                                     &mic_meter,
                                     &vmc_state,
                                     &portal_telemetry,
                                     &metrics,
+                                    &calibration_state,
                                     start.elapsed().as_secs_f32(),
                                     1.0 / 30.0,
                                 )
@@ -818,6 +1004,18 @@ fn spawn_render_thread(
                                     Ok(path.to_string_lossy().into_owned())
                                 });
                                 let _ = reply.send(res);
+                            }
+                            RenderCommand::Calibration { action, reply } => {
+                                let st = handle_calibration(
+                                    action,
+                                    &mut combiner,
+                                    &calibration_file,
+                                    &shared,
+                                    &portal_telemetry,
+                                    &metrics,
+                                    &calibration_state,
+                                );
+                                let _ = reply.send(st);
                             }
                             RenderCommand::Recalibrate => {
                                 combiner.recalibrate();
@@ -840,12 +1038,14 @@ fn spawn_render_thread(
                 if let Err(err) = render_once(
                     &mut engine,
                     &mut combiner,
+                    &calibration_file,
                     &shared,
                     &exchange,
                     &mic_meter,
                     &vmc_state,
                     &portal_telemetry,
                     &metrics,
+                    &calibration_state,
                     start.elapsed().as_secs_f32(),
                     dt,
                 ) {
@@ -880,31 +1080,53 @@ fn spawn_render_thread(
 fn render_once(
     engine: &mut RenderEngine,
     combiner: &mut TrackingCombiner,
+    calibration_file: &PathBuf,
     shared: &Arc<StdMutex<SharedRenderState>>,
     exchange: &Arc<FrameExchange>,
     mic_meter: &Arc<MicMeter>,
     vmc_state: &VmcState,
     portal_telemetry: &Arc<PortalCameraTelemetry>,
     metrics: &Arc<RenderMetrics>,
+    calibration_state: &Arc<StdMutex<CalibrationState>>,
     time_sec: f32,
     dt: f32,
 ) -> Result<()> {
-    let (cam_cfg, track_cfg, pose, manual_expressions) = {
+    let (cam_cfg, track_cfg, pose, manual_expressions, cal_active) = {
         let guard = shared.lock().expect("render state lock");
         (
             guard.camera_config.clone(),
             guard.tracking_config.clone(),
             guard.pose.clone(),
             guard.manual_expressions.clone(),
+            guard.calibration_active,
         )
     };
 
+    let show_debug = track_cfg.debug_overlay || cal_active;
     let face_sample = portal_telemetry.sample();
-    let debug_frame = if track_cfg.debug_overlay {
+    let debug_frame = if show_debug {
         portal_telemetry.debug_frame()
     } else {
         None
     };
+
+    if combiner.is_calibrating() {
+        if let Some(saved_profile) = combiner.tick_calibration(dt, &face_sample) {
+            if let Err(err) = saved_profile.save(calibration_file) {
+                tracing::error!("failed to save calibration profile: {err:#}");
+            } else {
+                tracing::info!(path = %calibration_file.display(), "saved personal calibration profile");
+            }
+            metrics.calibrated.store(true, Ordering::Relaxed);
+            if let Ok(mut guard) = shared.lock() {
+                guard.calibration_active = false;
+            }
+            portal_telemetry.set_debug_enabled(track_cfg.debug_overlay);
+        }
+        if let Ok(mut cs) = calibration_state.lock() {
+            *cs = combiner.calibration_state();
+        }
+    }
 
     let ext = ExternalTrackingInput {
         mic_rms: mic_meter.rms(),
@@ -926,7 +1148,7 @@ fn render_once(
         tracking,
         &pose,
     )?;
-    if track_cfg.debug_overlay {
+    if show_debug {
         waytuber_render::debug_overlay::draw_debug_overlay(
             engine.last_frame_mut(),
             debug_frame.as_ref(),
@@ -1066,6 +1288,65 @@ impl WaytuberDbus {
 
     async fn recalibrate(&self) -> fdo::Result<String> {
         let st = self.controller.recalibrate().await.map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn start_calibration(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .start_calibration()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn calibration_next(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .calibration_next()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn calibration_back(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .calibration_back()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn calibration_skip(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .calibration_skip()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn cancel_calibration(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .cancel_calibration()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn reset_calibration(&self) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .reset_calibration()
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn get_calibration_state(&self) -> fdo::Result<String> {
+        let st = self.controller.calibration_state();
         serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 

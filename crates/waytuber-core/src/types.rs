@@ -372,7 +372,53 @@ pub struct TrackingStatus {
     pub face_detected: bool,
     #[serde(default)]
     pub active_camera_device: Option<String>,
+    #[serde(default)]
+    pub calibrated: bool,
     pub talking: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationCheckItem {
+    pub id: String,
+    pub label: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationState {
+    pub active: bool,
+    pub completed: bool,
+    pub step_id: String,
+    pub step_title: String,
+    pub instruction: String,
+    pub step_index: u32,
+    pub total_steps: u32,
+    pub step_progress: f32,
+    pub hold_progress: f32,
+    pub face_detected: bool,
+    pub hands_detected: u8,
+    pub checklist: Vec<CalibrationCheckItem>,
+    pub profile_saved: bool,
+}
+
+impl Default for CalibrationState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            completed: false,
+            step_id: "idle".to_string(),
+            step_title: String::new(),
+            instruction: String::new(),
+            step_index: 0,
+            total_steps: 6,
+            step_progress: 0.0,
+            hold_progress: 0.0,
+            face_detected: false,
+            hands_detected: 0,
+            checklist: Vec::new(),
+            profile_saved: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

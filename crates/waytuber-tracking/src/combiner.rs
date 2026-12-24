@@ -1,10 +1,11 @@
+use crate::calibration::{CalibrationProfile, CalibrationSession};
 use crate::idle::IdleAnimator;
 use crate::steady::{NoiseFloor, RestingCalibrator, Steady};
 use crate::vmc::VmcSnapshot;
 use glam::Quat;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use waytuber_core::{FaceTrackingSample, TrackingConfig, TrackingFrame};
+use waytuber_core::{CalibrationState, FaceTrackingSample, TrackingConfig, TrackingFrame};
 
 #[derive(Debug, Default)]
 pub struct ExternalTrackingInput {
@@ -23,7 +24,8 @@ pub struct TrackingCombiner {
     pose_steady: [Steady; 7],
     arkit_steady: BTreeMap<String, Steady>,
     calibrator: RestingCalibrator,
-    pose_zero: [f32; 5],
+    profile: CalibrationProfile,
+    session: CalibrationSession,
     pending_pose_zero: bool,
 }
 
@@ -37,9 +39,72 @@ impl TrackingCombiner {
             pose_steady: [Steady::default(); 7],
             arkit_steady: BTreeMap::new(),
             calibrator: RestingCalibrator::default(),
-            pose_zero: [0.0; 5],
+            profile: CalibrationProfile::default(),
+            session: CalibrationSession::new(),
             pending_pose_zero: false,
         }
+    }
+
+    pub fn set_profile(&mut self, profile: CalibrationProfile) {
+        self.profile = profile;
+        self.calibrator.reset();
+    }
+
+    pub fn profile(&self) -> &CalibrationProfile {
+        &self.profile
+    }
+
+    pub fn is_calibrating(&self) -> bool {
+        self.session.is_active()
+    }
+
+    pub fn calibration_state(&self) -> CalibrationState {
+        self.session.snapshot(self.profile.calibrated)
+    }
+
+    pub fn start_calibration(&mut self) -> CalibrationState {
+        self.session.start(&self.profile);
+        self.calibration_state()
+    }
+
+    pub fn calibration_next(&mut self) -> (CalibrationState, Option<CalibrationProfile>) {
+        let completed = self.session.next();
+        if let Some(ref p) = completed {
+            self.set_profile(p.clone());
+        }
+        (self.calibration_state(), completed)
+    }
+
+    pub fn calibration_back(&mut self) -> CalibrationState {
+        self.session.back();
+        self.calibration_state()
+    }
+
+    pub fn calibration_skip(&mut self) -> (CalibrationState, Option<CalibrationProfile>) {
+        let completed = self.session.skip();
+        if let Some(ref p) = completed {
+            self.set_profile(p.clone());
+        }
+        (self.calibration_state(), completed)
+    }
+
+    pub fn cancel_calibration(&mut self) -> CalibrationState {
+        self.session.cancel();
+        self.calibration_state()
+    }
+
+    pub fn reset_calibration(&mut self) -> CalibrationState {
+        self.session.cancel();
+        self.set_profile(CalibrationProfile::default());
+        self.calibration_state()
+    }
+
+    pub fn tick_calibration(&mut self, dt: f32, face: &FaceTrackingSample) -> Option<CalibrationProfile> {
+        let completed = self.session.update(dt, face);
+        if let Some(ref p) = completed {
+            self.set_profile(p.clone());
+        }
+        completed
     }
 
     pub fn recalibrate(&mut self) {
@@ -76,18 +141,21 @@ impl TrackingCombiner {
         if cfg.camera_portal_enabled && input.face.detected {
             let f = &input.face;
             if self.pending_pose_zero {
-                self.pose_zero = [f.head_yaw, f.head_pitch, f.head_roll, f.head_x, f.head_y];
+                self.profile.pose_zero = [f.head_yaw, f.head_pitch, f.head_roll, f.head_x, f.head_y];
                 self.pending_pose_zero = false;
             }
-            target.head_yaw = (f.head_yaw - self.pose_zero[0]).clamp(-0.95, 0.95);
-            target.head_pitch = (f.head_pitch - self.pose_zero[1]).clamp(-0.75, 0.75);
-            target.head_roll = (f.head_roll - self.pose_zero[2]).clamp(-0.70, 0.70);
-            target.head_x = (f.head_x - self.pose_zero[3]).clamp(-1.0, 1.0);
-            target.head_y = (f.head_y - self.pose_zero[4]).clamp(-1.0, 1.0);
-            target.eye_gaze_x = f.eye_gaze_x;
-            target.eye_gaze_y = f.eye_gaze_y;
-            target.blink_left = f.blink_left;
-            target.blink_right = f.blink_right;
+            let pose = self.profile.apply_pose(f);
+            let gaze = self.profile.apply_gaze(f);
+            let blinks = self.profile.apply_blinks(f);
+            target.head_yaw = pose[0];
+            target.head_pitch = pose[1];
+            target.head_roll = pose[2];
+            target.head_x = pose[3];
+            target.head_y = pose[4];
+            target.eye_gaze_x = gaze[0];
+            target.eye_gaze_y = gaze[1];
+            target.blink_left = blinks[0];
+            target.blink_right = blinks[1];
             target.mouth_aa = f.mouth_aa;
             target.mouth_ih = f.mouth_ih;
             target.mouth_ou = f.mouth_ou;
@@ -117,11 +185,15 @@ impl TrackingCombiner {
                     && f.happy < 0.25
                     && f.angry < 0.25
                     && f.surprised < 0.25
-                    && f.head_yaw.abs() < 0.35
-                    && f.head_pitch.abs() < 0.30;
+                    && target.head_yaw.abs() < 0.35
+                    && target.head_pitch.abs() < 0.30;
                 self.calibrator.advance(dt, calm_face);
                 for (name, &raw) in &f.arkit {
-                    let cal = self.calibrator.calibrate_channel(name, raw, dt, calm_face);
+                    let cal = if let Some(v) = self.profile.apply_arkit(name, raw) {
+                        v
+                    } else {
+                        self.calibrator.calibrate_channel(name, raw, dt, calm_face)
+                    };
                     if cal > 0.002 {
                         target.arkit.insert(name.clone(), cal);
                     }
@@ -131,6 +203,18 @@ impl TrackingCombiner {
                 if close > 0.05 && jaw < 0.45 {
                     let closed_jaw = (jaw - close * 0.65).max(0.0);
                     target.arkit.insert("jawOpen".into(), closed_jaw);
+                }
+                if self.profile.calibrated {
+                    if let Some(&jaw_cal) = target.arkit.get("jawOpen") {
+                        target.mouth_aa = target.mouth_aa.max(jaw_cal);
+                        target.mouth_open = target.mouth_open.max(jaw_cal);
+                    }
+                    if let Some(&funnel_cal) = target.arkit.get("mouthFunnel") {
+                        target.mouth_oh = target.mouth_oh.max(funnel_cal * 0.9);
+                    }
+                    if let Some(&pucker_cal) = target.arkit.get("mouthPucker") {
+                        target.mouth_ou = target.mouth_ou.max(pucker_cal);
+                    }
                 }
             }
             for (bone, &rot) in &f.bone_rotations {
