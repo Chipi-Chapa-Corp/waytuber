@@ -158,6 +158,10 @@ pub struct TrackingConfig {
     pub vmc_port: u16,
     pub camera_portal_enabled: bool,
     pub idle_enabled: bool,
+    #[serde(default)]
+    pub camera_device: Option<String>,
+    #[serde(default)]
+    pub debug_overlay: bool,
 }
 
 impl Default for TrackingConfig {
@@ -170,8 +174,30 @@ impl Default for TrackingConfig {
             vmc_port: 39539,
             camera_portal_enabled: false,
             idle_enabled: true,
+            camera_device: None,
+            debug_overlay: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TrackingDebugData {
+    #[serde(default)]
+    pub face_pts: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub eye_pts: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub lip_pts: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub pose_lines: Vec<[f32; 4]>,
+    #[serde(default)]
+    pub hand_lines: Vec<[f32; 4]>,
+    #[serde(default)]
+    pub mouth_shown: f32,
+    #[serde(default)]
+    pub tracker_fps: f32,
+    #[serde(default)]
+    pub hands_detected: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,6 +243,8 @@ pub struct FaceTrackingSample {
     pub arkit: BTreeMap<String, f32>,
     #[serde(default)]
     pub bone_rotations: BTreeMap<String, [f32; 4]>,
+    #[serde(default)]
+    pub debug: Option<TrackingDebugData>,
 }
 
 impl Default for FaceTrackingSample {
@@ -243,6 +271,7 @@ impl Default for FaceTrackingSample {
             surprised: 0.0,
             arkit: BTreeMap::new(),
             bone_rotations: BTreeMap::new(),
+            debug: None,
         }
     }
 }
@@ -339,6 +368,8 @@ pub struct TrackingStatus {
     pub vmc_listening: bool,
     pub vmc_packets_received: u64,
     pub camera_portal_active: bool,
+    #[serde(default)]
+    pub active_camera_device: Option<String>,
     pub talking: bool,
 }
 

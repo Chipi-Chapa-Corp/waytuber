@@ -101,6 +101,15 @@ async fn main() -> Result<()> {
         }
     });
 
+    let hotplug_ctrl = controller.clone();
+    let hotplug_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            hotplug_ctrl.try_hotplug_camera().await;
+        }
+    });
+
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("received SIGINT, shutting down waytuberd");
@@ -113,6 +122,7 @@ async fn main() -> Result<()> {
         }
     }
 
+    hotplug_task.abort();
     signal_task.abort();
     controller.shutdown().await;
     Ok(())

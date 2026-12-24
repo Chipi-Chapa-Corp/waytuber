@@ -13,16 +13,16 @@ pub struct NoiseFloor {
 
 impl NoiseFloor {
     pub const POSE: Self = Self {
-        floor: 1.8,
-        size: 0.008,
+        floor: 2.6,
+        size: 0.006,
     };
     pub const BLENDSHAPE: Self = Self {
-        floor: 2.2,
-        size: 0.014,
+        floor: 3.4,
+        size: 0.012,
     };
     pub const BLINK: Self = Self {
-        floor: 5.0,
-        size: 0.012,
+        floor: 7.5,
+        size: 0.010,
     };
 
     fn pull(self, gap: f32, dt: f32) -> f32 {
@@ -69,17 +69,17 @@ impl RestingCalibrator {
             return raw.clamp(0.0, 1.0);
         }
         let val = raw.clamp(0.0, 1.0);
-        let entry = self.baselines.entry(name.to_string()).or_insert(val.min(0.25));
+        let entry = self.baselines.entry(name.to_string()).or_insert(val.min(0.14));
         if calm_face {
-            let speed = if self.elapsed_sec < 8.0 { 1.4 } else { 0.12 };
+            let speed = if self.elapsed_sec < 8.0 { 0.85 } else { 0.08 };
             let alpha = 1.0 - (-speed * dt.clamp(0.001, 0.1)).exp();
             if val < *entry {
-                *entry = (*entry + (val - *entry) * (alpha * 2.5)).clamp(0.0, 0.35);
-            } else if val < 0.32 {
-                *entry = (*entry + (val - *entry) * alpha).clamp(0.0, 0.35);
+                *entry = (*entry + (val - *entry) * (alpha * 2.5)).clamp(0.0, 0.18);
+            } else if val < 0.22 {
+                *entry = (*entry + (val - *entry) * alpha).clamp(0.0, 0.18);
             }
         }
-        let base = (*entry).clamp(0.0, 0.35);
+        let base = (*entry).clamp(0.0, 0.18);
         if base < 0.01 {
             return val;
         }
@@ -94,19 +94,23 @@ impl RestingCalibrator {
 }
 
 fn should_calibrate(name: &str) -> bool {
-    !matches!(
+    matches!(
         name,
-        "eyeBlinkLeft"
-            | "eyeBlinkRight"
-            | "eyeLookDownLeft"
-            | "eyeLookDownRight"
-            | "eyeLookInLeft"
-            | "eyeLookInRight"
-            | "eyeLookOutLeft"
-            | "eyeLookOutRight"
-            | "eyeLookUpLeft"
-            | "eyeLookUpRight"
-            | "tongueOut"
+        "browDownLeft"
+            | "browDownRight"
+            | "browInnerUp"
+            | "browOuterUpLeft"
+            | "browOuterUpRight"
+            | "mouthFrownLeft"
+            | "mouthFrownRight"
+            | "mouthSmileLeft"
+            | "mouthSmileRight"
+            | "cheekSquintLeft"
+            | "cheekSquintRight"
+            | "noseSneerLeft"
+            | "noseSneerRight"
+            | "eyeSquintLeft"
+            | "eyeSquintRight"
     )
 }
 
@@ -141,12 +145,12 @@ mod tests {
     fn resting_calibrator_zeros_neutral_bias() {
         let mut cal = RestingCalibrator::default();
         let mut out = 1.0;
-        for _ in 0..90 {
+        for _ in 0..120 {
             cal.advance(1.0 / 30.0, true);
-            out = cal.calibrate_channel("browDownLeft", 0.18, 1.0 / 30.0, true);
+            out = cal.calibrate_channel("browDownLeft", 0.14, 1.0 / 30.0, true);
         }
         assert!(out < 0.03, "neutral bias should calibrate near 0, got {out}");
         let active = cal.calibrate_channel("browDownLeft", 0.85, 1.0 / 30.0, false);
-        assert!(active > 0.78, "strong browDown should remain strong, got {active}");
+        assert!(active > 0.80, "strong browDown should remain strong, got {active}");
     }
 }

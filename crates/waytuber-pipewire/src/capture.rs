@@ -16,19 +16,49 @@ use waytuber_core::FaceTrackingSample;
 
 pub struct PortalCameraTelemetry {
     active: AtomicBool,
+    debug_enabled: AtomicBool,
     sample: Mutex<FaceTrackingSample>,
+    active_device: Mutex<Option<String>>,
+    debug_frame: Mutex<Option<(u32, u32, Vec<u8>)>>,
 }
 
 impl PortalCameraTelemetry {
     pub fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
+            debug_enabled: AtomicBool::new(false),
             sample: Mutex::new(FaceTrackingSample::default()),
+            active_device: Mutex::new(None),
+            debug_frame: Mutex::new(None),
         }
     }
 
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn set_debug_enabled(&self, enabled: bool) {
+        self.debug_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            if let Ok(mut guard) = self.debug_frame.lock() {
+                *guard = None;
+            }
+        }
+    }
+
+    pub fn debug_enabled(&self) -> bool {
+        self.debug_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn active_device(&self) -> Option<String> {
+        self.active_device.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn debug_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+        if !self.debug_enabled() {
+            return None;
+        }
+        self.debug_frame.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn sample(&self) -> FaceTrackingSample {
@@ -38,6 +68,18 @@ impl PortalCameraTelemetry {
     fn update(&self, next: FaceTrackingSample) {
         if let Ok(mut guard) = self.sample.lock() {
             *guard = next;
+        }
+    }
+
+    fn set_active_device(&self, dev: Option<String>) {
+        if let Ok(mut guard) = self.active_device.lock() {
+            *guard = dev;
+        }
+    }
+
+    fn update_debug_frame(&self, w: u32, h: u32, rgb: Vec<u8>) {
+        if let Ok(mut guard) = self.debug_frame.try_lock() {
+            *guard = Some((w, h, rgb));
         }
     }
 }
@@ -103,6 +145,7 @@ impl PortalCameraHandle {
     pub fn start_from_portal_fd(
         fd: OwnedFd,
         telemetry: Arc<PortalCameraTelemetry>,
+        preferred_device: Option<String>,
     ) -> Result<Self> {
         crate::init_pipewire();
         let (tx, rx) = pw::channel::channel::<CaptureCommand>();
@@ -121,10 +164,17 @@ impl PortalCameraHandle {
         let pw_thread = thread::Builder::new()
             .name("waytuber-portal-cam".to_string())
             .spawn(move || {
-                if let Err(err) = run_capture_loop(fd, tele_for_pw.clone(), slot_for_pw, rx) {
+                if let Err(err) = run_capture_loop(
+                    fd,
+                    tele_for_pw.clone(),
+                    slot_for_pw,
+                    rx,
+                    preferred_device,
+                ) {
                     tracing::warn!("Portal camera capture loop stopped: {err:#}");
                 }
                 tele_for_pw.active.store(false, Ordering::Relaxed);
+                tele_for_pw.set_active_device(None);
                 tele_for_pw.update(FaceTrackingSample::default());
             })?;
 
@@ -139,6 +189,10 @@ impl PortalCameraHandle {
 
     pub fn telemetry(&self) -> &Arc<PortalCameraTelemetry> {
         &self.telemetry
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.pw_thread.as_ref().is_none_or(|h| h.is_finished())
     }
 
     pub fn stop(mut self) {
@@ -208,9 +262,16 @@ fn run_face_tracker_worker(slot: Arc<LatestFrameSlot>, telemetry: Arc<PortalCame
     tracing::info!(script = %script.display(), "MediaPipe 52-blendshape face tracker started");
 
     while let Some((w, h, rgb)) = slot.take() {
-        let mut hdr = [0u8; 8];
+        let debug_on = telemetry.debug_enabled();
+        if debug_on {
+            let (tw, th, thumb) = downsample_rgb_half(w as usize, h as usize, &rgb);
+            telemetry.update_debug_frame(tw, th, thumb);
+        }
+        let flags: u32 = if debug_on { 1 } else { 0 };
+        let mut hdr = [0u8; 12];
         hdr[0..4].copy_from_slice(&w.to_le_bytes());
         hdr[4..8].copy_from_slice(&h.to_le_bytes());
+        hdr[8..12].copy_from_slice(&flags.to_le_bytes());
         if stdin.write_all(&hdr).is_err()
             || stdin.write_all(&rgb).is_err()
             || stdin.flush().is_err()
@@ -233,25 +294,31 @@ fn run_face_tracker_worker(slot: Arc<LatestFrameSlot>, telemetry: Arc<PortalCame
     let _ = child.wait();
 }
 
+struct CameraCandidate {
+    node_id: u32,
+    serial: Option<String>,
+    name: String,
+    description: String,
+    priority: i32,
+}
+
 fn run_capture_loop(
     fd: OwnedFd,
     telemetry: Arc<PortalCameraTelemetry>,
     frame_slot: Arc<LatestFrameSlot>,
     rx: pw::channel::Receiver<CaptureCommand>,
+    preferred_device: Option<String>,
 ) -> Result<()> {
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextBox::new(mainloop.loop_(), None)?;
     let core = context.connect_fd(fd, None)?;
 
-    let target_serial = Rc::new(std::cell::RefCell::new(None::<String>));
-    let target_cb = target_serial.clone();
+    let candidates = Rc::new(std::cell::RefCell::new(Vec::<CameraCandidate>::new()));
+    let candidates_cb = candidates.clone();
     let registry = core.get_registry()?;
     let _reg_listener = registry
         .add_listener_local()
         .global(move |global| {
-            if target_cb.borrow().is_some() {
-                return;
-            }
             if global.type_ != pw::types::ObjectType::Node {
                 return;
             }
@@ -262,17 +329,20 @@ fn run_capture_loop(
             let is_self = props.get("node.name") == Some("waytuber-camera")
                 || props.get("device.api") == Some("waytuber");
             if is_video_source && !is_self {
-                let target = props
-                    .get("object.serial")
-                    .or_else(|| props.get("node.name"))
-                    .map(String::from);
-                tracing::info!(
-                    node_id = global.id,
-                    target = ?target,
-                    name = props.get("node.description").unwrap_or("unknown"),
-                    "selected physical camera via Camera portal"
-                );
-                *target_cb.borrow_mut() = target;
+                let name = props.get("node.name").unwrap_or("").to_string();
+                let description = props.get("node.description").unwrap_or(&name).to_string();
+                let serial = props.get("object.serial").map(String::from);
+                let priority = props
+                    .get("priority.session")
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(0);
+                candidates_cb.borrow_mut().push(CameraCandidate {
+                    node_id: global.id,
+                    serial,
+                    name,
+                    description,
+                    priority,
+                });
             }
         })
         .register();
@@ -294,6 +364,41 @@ fn run_capture_loop(
             .iterate(pw::loop_::Timeout::Finite(std::time::Duration::from_millis(20)));
     }
 
+    let chosen = {
+        let mut list = candidates.borrow_mut();
+        list.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.node_id.cmp(&b.node_id)));
+        let pref = preferred_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+        if let Some(p) = pref {
+            list.iter()
+                .find(|c| {
+                    c.name == p
+                        || c.serial.as_deref() == Some(p)
+                        || c.description.eq_ignore_ascii_case(p)
+                })
+                .or_else(|| list.first())
+                .map(|c| {
+                    (
+                        c.serial.clone().unwrap_or_else(|| c.name.clone()),
+                        c.name.clone(),
+                        c.description.clone(),
+                        c.node_id,
+                    )
+                })
+        } else {
+            list.first().map(|c| {
+                (
+                    c.serial.clone().unwrap_or_else(|| c.name.clone()),
+                    c.name.clone(),
+                    c.description.clone(),
+                    c.node_id,
+                )
+            })
+        }
+    };
+
     let mut props = pw::properties::properties! {
         *pw::keys::MEDIA_TYPE => "Video",
         *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -301,7 +406,14 @@ fn run_capture_loop(
         *pw::keys::NODE_NAME => "waytuber-portal-tracker",
         *pw::keys::APP_NAME => "Waytuber",
     };
-    if let Some(target) = target_serial.borrow().as_deref() {
+    if let Some((target, name, desc, node_id)) = chosen {
+        tracing::info!(
+            node_id,
+            target = %target,
+            name = %desc,
+            "selected physical camera via Camera portal"
+        );
+        telemetry.set_active_device(Some(if desc.is_empty() { name } else { desc }));
         props.insert("target.object", target);
     }
 
@@ -454,7 +566,7 @@ fn convert_to_downsampled_rgb(
     if w < 16 || h < 16 {
         return None;
     }
-    let step = if w >= 640 { 2 } else { 1 };
+    let step = if w >= 1280 { 2 } else { 1 };
     let dw = w / step;
     let dh = h / step;
     let mut rgb = Vec::with_capacity(dw * dh * 3);
@@ -507,6 +619,24 @@ fn convert_to_downsampled_rgb(
         }
     }
     Some((dw as u32, dh as u32, rgb))
+}
+
+fn downsample_rgb_half(w: usize, h: usize, rgb: &[u8]) -> (u32, u32, Vec<u8>) {
+    if w <= 320 || h <= 240 {
+        return (w as u32, h as u32, rgb.to_vec());
+    }
+    let step = (w / 320).max(1);
+    let tw = w / step;
+    let th = h / step;
+    let mut out = Vec::with_capacity(tw * th * 3);
+    for y in (0..h).step_by(step).take(th) {
+        let row = y * w * 3;
+        for x in (0..w).step_by(step).take(tw) {
+            let idx = row + x * 3;
+            out.extend_from_slice(&rgb[idx..idx + 3]);
+        }
+    }
+    (tw as u32, th as u32, out)
 }
 
 fn build_capture_buffers_pod() -> Vec<u8> {

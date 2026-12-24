@@ -1,3 +1,4 @@
+pub mod debug_overlay;
 pub mod extensions;
 pub mod pngtuber;
 pub mod vrm;
@@ -157,6 +158,10 @@ impl RenderEngine {
 
     pub fn last_frame(&self) -> &FrameBuffer {
         &self.frame
+    }
+
+    pub fn last_frame_mut(&mut self) -> &mut FrameBuffer {
+        &mut self.frame
     }
 
     pub fn last_timings(&self) -> RenderTimings {

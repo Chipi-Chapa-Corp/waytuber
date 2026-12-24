@@ -114,6 +114,7 @@ impl DaemonController {
         let mic_meter = Arc::new(MicMeter::new());
         let vmc_state = VmcState::new();
         let portal_cam_telemetry = Arc::new(PortalCameraTelemetry::new());
+        portal_cam_telemetry.set_debug_enabled(config.tracking.debug_overlay);
         let metrics = Arc::new(RenderMetrics::new());
 
         let render_state = Arc::new(StdMutex::new(SharedRenderState {
@@ -190,6 +191,7 @@ impl DaemonController {
                 Ok(fd) => match PortalCameraHandle::start_from_portal_fd(
                     fd,
                     portal_cam_telemetry.clone(),
+                    config.tracking.camera_device.clone(),
                 ) {
                     Ok(h) => Some(h),
                     Err(err) => {
@@ -278,6 +280,7 @@ impl DaemonController {
                 vmc_listening: self.vmc_state.is_listening(),
                 vmc_packets_received: vmc_snap.packets_received,
                 camera_portal_active: self.portal_cam_telemetry.is_active(),
+                active_camera_device: self.portal_cam_telemetry.active_device(),
                 talking: self.metrics.talking.load(Ordering::Relaxed),
             },
             portals: inner.portals.clone(),
@@ -534,18 +537,22 @@ impl DaemonController {
             inner.vmc = Some(VmcReceiver::spawn(cfg.vmc_port, self.vmc_state.clone()).await?);
         }
 
+        let device_changed = inner.config.tracking.camera_device != cfg.camera_device;
+        if (!cfg.camera_portal_enabled || device_changed) && inner.portal_cam.is_some() {
+            if let Some(pc) = inner.portal_cam.take() {
+                pc.stop();
+            }
+        }
         if cfg.camera_portal_enabled && inner.portal_cam.is_none() {
             let fd = waytuber_portals::open_camera_pipewire_fd().await?;
             inner.portal_cam = Some(PortalCameraHandle::start_from_portal_fd(
                 fd,
                 self.portal_cam_telemetry.clone(),
+                cfg.camera_device.clone(),
             )?);
-        } else if !cfg.camera_portal_enabled {
-            if let Some(pc) = inner.portal_cam.take() {
-                pc.stop();
-            }
         }
 
+        self.portal_cam_telemetry.set_debug_enabled(cfg.debug_overlay);
         inner.config.tracking = cfg;
         let _ = inner.config.save(&inner.paths.config_file);
         let status = self.build_status_locked(&inner);
@@ -553,6 +560,77 @@ impl DaemonController {
             tracking: status.tracking.clone(),
         });
         Ok(status)
+    }
+
+    pub async fn set_tracking_camera(&self, device: &str) -> Result<DaemonStatus> {
+        let mut cfg = self.inner.lock().await.config.tracking.clone();
+        let trimmed = device.trim();
+        cfg.camera_device = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self.configure_tracking(cfg).await
+    }
+
+    pub async fn set_debug_overlay(&self, enabled: bool) -> Result<DaemonStatus> {
+        let mut inner = self.inner.lock().await;
+        inner.config.tracking.debug_overlay = enabled;
+        self.portal_cam_telemetry.set_debug_enabled(enabled);
+        let _ = inner.config.save(&inner.paths.config_file);
+        let status = self.build_status_locked(&inner);
+        let _ = self.event_tx.send(DaemonEvent::TrackingChanged {
+            tracking: status.tracking.clone(),
+        });
+        Ok(status)
+    }
+
+    pub async fn try_hotplug_camera(&self) {
+        let (want, preferred) = {
+            let mut inner = self.inner.lock().await;
+            if !inner.config.tracking.camera_portal_enabled {
+                return;
+            }
+            if let Some(pc) = &inner.portal_cam {
+                if !pc.is_finished() {
+                    return;
+                }
+                if let Some(dead) = inner.portal_cam.take() {
+                    dead.stop();
+                }
+            }
+            (true, inner.config.tracking.camera_device.clone())
+        };
+        if !want {
+            return;
+        }
+        if !waytuber_portals::probe_capabilities().await.camera_present {
+            return;
+        }
+        let Ok(fd) = waytuber_portals::open_camera_pipewire_fd().await else {
+            return;
+        };
+        let mut inner = self.inner.lock().await;
+        if !inner.config.tracking.camera_portal_enabled || inner.portal_cam.is_some() {
+            return;
+        }
+        match PortalCameraHandle::start_from_portal_fd(
+            fd,
+            self.portal_cam_telemetry.clone(),
+            preferred,
+        ) {
+            Ok(h) => {
+                tracing::info!("hot-plugged physical camera into face tracker");
+                inner.portal_cam = Some(h);
+                let status = self.build_status_locked(&inner);
+                let _ = self.event_tx.send(DaemonEvent::TrackingChanged {
+                    tracking: status.tracking,
+                });
+            }
+            Err(err) => {
+                tracing::debug!("hotplug camera attach failed: {err:#}");
+            }
+        }
     }
 
     pub async fn set_notifications_enabled(&self, enabled: bool) -> bool {
@@ -808,10 +886,17 @@ fn render_once(
         )
     };
 
+    let face_sample = portal_telemetry.sample();
+    let debug_frame = if track_cfg.debug_overlay {
+        portal_telemetry.debug_frame()
+    } else {
+        None
+    };
+
     let ext = ExternalTrackingInput {
         mic_rms: mic_meter.rms(),
         mic_zcr: mic_meter.zcr(),
-        face: portal_telemetry.sample(),
+        face: face_sample.clone(),
         vmc: vmc_state.snapshot(),
         manual_expressions,
     };
@@ -819,7 +904,7 @@ fn render_once(
     let tracking = combiner.update(dt, &track_cfg, pose.frozen, &ext);
     metrics.talking.store(tracking.talking, Ordering::Relaxed);
 
-    let fb = engine.render_frame(
+    engine.render_frame(
         cam_cfg.width,
         cam_cfg.height,
         cam_cfg.background,
@@ -828,6 +913,15 @@ fn render_once(
         tracking,
         &pose,
     )?;
+    if track_cfg.debug_overlay {
+        waytuber_render::debug_overlay::draw_debug_overlay(
+            engine.last_frame_mut(),
+            debug_frame.as_ref(),
+            &face_sample,
+            tracking,
+        );
+    }
+    let fb = engine.last_frame();
     exchange.update_rgba(fb.width, fb.height, &fb.rgba);
     Ok(())
 }
@@ -972,6 +1066,13 @@ impl WaytuberDbus {
         camera_portal_enabled: bool,
         idle_enabled: bool,
     ) -> fdo::Result<String> {
+        let (camera_device, debug_overlay) = {
+            let inner = self.controller.inner.lock().await;
+            (
+                inner.config.tracking.camera_device.clone(),
+                inner.config.tracking.debug_overlay,
+            )
+        };
         let st = self
             .controller
             .configure_tracking(TrackingConfig {
@@ -982,7 +1083,27 @@ impl WaytuberDbus {
                 vmc_port,
                 camera_portal_enabled,
                 idle_enabled,
+                camera_device,
+                debug_overlay,
             })
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn set_tracking_camera(&self, device: &str) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .set_tracking_camera(device)
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn set_debug_overlay(&self, enabled: bool) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .set_debug_overlay(enabled)
             .await
             .map_err(to_fdo_err)?;
         serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))

@@ -54,6 +54,8 @@ trait WaytuberDaemon {
         camera_portal_enabled: bool,
         idle_enabled: bool,
     ) -> zbus::Result<String>;
+    fn set_tracking_camera(&self, device: &str) -> zbus::Result<String>;
+    fn set_debug_overlay(&self, enabled: bool) -> zbus::Result<String>;
     fn set_notifications_enabled(&self, enabled: bool) -> zbus::Result<bool>;
     fn snapshot(&self, path: &str) -> zbus::Result<String>;
     fn bind_global_shortcuts(&self) -> zbus::Result<String>;
@@ -222,6 +224,12 @@ enum TrackingAction {
         port: Option<u16>,
     },
     Camera {
+        #[arg(value_enum)]
+        state: ToggleState,
+        #[arg(long, help = "Preferred physical camera name, description, serial, or 'auto'")]
+        device: Option<String>,
+    },
+    Debug {
         #[arg(value_enum)]
         state: ToggleState,
     },
@@ -646,7 +654,10 @@ async fn main() -> Result<()> {
                 let st: DaemonStatus = serde_json::from_str(&raw)?;
                 print_status(&st, cli.json)?;
             }
-            TrackingAction::Camera { state } => {
+            TrackingAction::Camera { state, device } => {
+                if let Some(dev) = device {
+                    let _ = proxy.set_tracking_camera(&dev).await?;
+                }
                 let mut cfg = fetch_status(&proxy).await?.tracking.config;
                 cfg.camera_portal_enabled = state.as_bool();
                 let raw = proxy
@@ -660,6 +671,11 @@ async fn main() -> Result<()> {
                         cfg.idle_enabled,
                     )
                     .await?;
+                let st: DaemonStatus = serde_json::from_str(&raw)?;
+                print_status(&st, cli.json)?;
+            }
+            TrackingAction::Debug { state } => {
+                let raw = proxy.set_debug_overlay(state.as_bool()).await?;
                 let st: DaemonStatus = serde_json::from_str(&raw)?;
                 print_status(&st, cli.json)?;
             }

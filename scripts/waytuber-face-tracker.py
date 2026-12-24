@@ -90,6 +90,11 @@ def clamp01(x: float) -> float:
     return 0.0 if x < 0.0 else (1.0 if x > 1.0 else x)
 
 
+def smoothstep(x: float, lo: float, hi: float) -> float:
+    t = clamp01((x - lo) / max(hi - lo, 1e-6))
+    return t * t * (3.0 - 2.0 * t)
+
+
 def remap(x: float, lo: float, hi: float) -> float:
     if hi <= lo:
         return 0.0
@@ -313,7 +318,69 @@ def finger_curl(lm, base_i: int, mid_i: int, tip_i: int) -> float:
     v2 = normalize(np.array([lm[tip_i].x - lm[mid_i].x, lm[tip_i].y - lm[mid_i].y, lm[tip_i].z - lm[mid_i].z]))
     dot = float(np.clip(np.dot(v1, v2), -1.0, 1.0))
     angle = math.acos(dot)
-    return clamp01(angle / 1.55)
+    return clamp01(angle / 1.42)
+
+
+FACE_OVAL_IDX = [
+    10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
+    397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
+    172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
+    70, 63, 105, 66, 107, 336, 296, 334, 293, 300,
+    168, 6, 197, 195, 5, 4, 1, 19, 94, 2,
+]
+EYE_IDX = [
+    33, 160, 158, 133, 153, 144, 468,
+    362, 385, 387, 263, 373, 380, 473,
+]
+LIP_IDX = [
+    61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291,
+    375, 321, 405, 314, 17, 84, 181, 91, 146,
+    78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308,
+    324, 318, 402, 317, 14, 87, 178, 88, 95,
+]
+HAND_EDGES = [
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20),
+    (0, 17),
+]
+POSE_EDGES = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16)]
+
+ARKIT_GAINS = {
+    "jawOpen": 1.28,
+    "mouthSmileLeft": 1.25,
+    "mouthSmileRight": 1.25,
+    "mouthFrownLeft": 1.45,
+    "mouthFrownRight": 1.45,
+    "browDownLeft": 1.65,
+    "browDownRight": 1.65,
+    "browInnerUp": 1.50,
+    "browOuterUpLeft": 1.35,
+    "browOuterUpRight": 1.35,
+    "noseSneerLeft": 1.35,
+    "noseSneerRight": 1.35,
+    "cheekSquintLeft": 1.25,
+    "cheekSquintRight": 1.25,
+    "cheekPuff": 1.35,
+    "mouthFunnel": 1.25,
+    "mouthPucker": 1.25,
+    "mouthUpperUpLeft": 1.25,
+    "mouthUpperUpRight": 1.25,
+    "mouthLowerDownLeft": 1.25,
+    "mouthLowerDownRight": 1.25,
+    "tongueOut": 1.30,
+}
+
+MOUTH_ARKIT_KEYS = {
+    "jawOpen", "mouthClose", "mouthFunnel", "mouthPucker", "mouthLeft", "mouthRight",
+    "mouthSmileLeft", "mouthSmileRight", "mouthFrownLeft", "mouthFrownRight",
+    "mouthDimpleLeft", "mouthDimpleRight", "mouthStretchLeft", "mouthStretchRight",
+    "mouthRollLower", "mouthRollUpper", "mouthShrugLower", "mouthShrugUpper",
+    "mouthPressLeft", "mouthPressRight", "mouthLowerDownLeft", "mouthLowerDownRight",
+    "mouthUpperUpLeft", "mouthUpperUpRight", "cheekPuff", "tongueOut",
+}
 
 
 def compute_hand_world_quat(wlm, side: float) -> list[float]:
@@ -350,18 +417,12 @@ class BodyKinematicsTracker:
             "left": OneEuroVec3(2.0, 1.6),
             "right": OneEuroVec3(2.0, 1.6),
         }
-        self.spine_roll_filter = OneEuroScalar(1.2, 0.6)
-        self.head_filters = {
-            "yaw": OneEuroScalar(1.6, 1.0),
-            "pitch": OneEuroScalar(1.6, 1.0),
-            "roll": OneEuroScalar(1.6, 1.0),
-            "x": OneEuroScalar(1.2, 0.6),
-            "y": OneEuroScalar(1.2, 0.6),
-            "gx": OneEuroScalar(2.4, 1.4),
-            "gy": OneEuroScalar(2.4, 1.4),
-        }
+        self.spine_roll_filter = OneEuroScalar(1.4, 0.7)
+        self.last_hands: dict[str, tuple[object, object, object, float]] = {}
 
-    def solve_body_and_hands(self, pose_res, hand_res, t_sec: float) -> dict[str, list[float]]:
+    def solve_body_and_hands(
+        self, pose_res, hand_res, t_sec: float, face_span: float = 0.22
+    ) -> tuple[dict[str, list[float]], dict[str, tuple[object, object, object]]]:
         bones: dict[str, list[float]] = {}
         has_pose = bool(pose_res and pose_res.pose_world_landmarks and pose_res.pose_landmarks)
         wlm = pose_res.pose_world_landmarks[0] if has_pose else None
@@ -373,13 +434,22 @@ class BodyKinematicsTracker:
                 wrist_2d = hlm[0]
                 if not in_frame(wrist_2d, 0.015):
                     continue
+                conf = 1.0
+                if hand_res.handedness and idx < len(hand_res.handedness) and hand_res.handedness[idx]:
+                    conf = float(getattr(hand_res.handedness[idx][0], "score", 1.0))
+                if conf < 0.60:
+                    continue
+                palm_span = math.hypot(hlm[9].x - hlm[0].x, hlm[9].y - hlm[0].y)
+                if palm_span < max(0.03, face_span * 0.16) or palm_span > max(0.55, face_span * 2.2):
+                    continue
+
                 prefix = None
                 if ilm is not None:
                     d_left_avatar = math.hypot(wrist_2d.x - ilm[16].x, wrist_2d.y - ilm[16].y)
                     d_right_avatar = math.hypot(wrist_2d.x - ilm[15].x, wrist_2d.y - ilm[15].y)
                     vis16 = getattr(ilm[16], "visibility", 0.0)
                     vis15 = getattr(ilm[15], "visibility", 0.0)
-                    if min(d_left_avatar, d_right_avatar) < 0.22 and max(vis15, vis16) > 0.35:
+                    if min(d_left_avatar, d_right_avatar) < 0.24 and max(vis15, vis16) > 0.35:
                         prefix = "left" if d_left_avatar <= d_right_avatar else "right"
                 if prefix is None:
                     if hand_res.handedness and idx < len(hand_res.handedness) and hand_res.handedness[idx]:
@@ -389,6 +459,15 @@ class BodyKinematicsTracker:
                         prefix = "left" if wrist_2d.x < 0.5 else "right"
                 if prefix not in detected_hands:
                     detected_hands[prefix] = (hlm, hwlm, wrist_2d)
+                    self.last_hands[prefix] = (hlm, hwlm, wrist_2d, t_sec)
+
+        for prefix in ("left", "right"):
+            if prefix not in detected_hands and prefix in self.last_hands:
+                hlm, hwlm, wrist_2d, seen_t = self.last_hands[prefix]
+                if t_sec - seen_t <= 0.16:
+                    detected_hands[prefix] = (hlm, hwlm, wrist_2d)
+                else:
+                    del self.last_hands[prefix]
 
         arm_configs = [
             ("right", 11, 13, 15, -1.0),
@@ -489,17 +568,21 @@ class BodyKinematicsTracker:
                 c1 = finger_curl(hlm, 0, mcp, pip)
                 c2 = finger_curl(hlm, mcp, pip, dip)
                 c3 = finger_curl(hlm, pip, dip, tip)
-                bones[f"{prefix}{fname}Proximal"] = quat_from_axis_angle(curl_axis, c1 * 1.25)
-                bones[f"{prefix}{fname}Intermediate"] = quat_from_axis_angle(curl_axis, c2 * 1.35)
-                bones[f"{prefix}{fname}Distal"] = quat_from_axis_angle(curl_axis, c3 * 1.15)
+                clenched = smoothstep(c1 + c2 + c3, 1.55, 2.25)
+                c1 = min(1.0, c1 + (1.0 - c1) * clenched * 0.65)
+                c2 = min(1.0, c2 + (1.0 - c2) * clenched * 0.75)
+                c3 = min(1.0, c3 + (1.0 - c3) * clenched * 0.65)
+                bones[f"{prefix}{fname}Proximal"] = quat_from_axis_angle(curl_axis, c1 * 1.40)
+                bones[f"{prefix}{fname}Intermediate"] = quat_from_axis_angle(curl_axis, c2 * 1.65)
+                bones[f"{prefix}{fname}Distal"] = quat_from_axis_angle(curl_axis, c3 * 1.10)
 
             tc1 = finger_curl(hlm, 1, 2, 3)
             tc2 = finger_curl(hlm, 2, 3, 4)
             thumb_axis = np.array([0.0, -side, -0.35 * side], dtype=np.float64)
-            bones[f"{prefix}ThumbProximal"] = quat_from_axis_angle(thumb_axis, tc1 * 0.9)
-            bones[f"{prefix}ThumbDistal"] = quat_from_axis_angle(thumb_axis, tc2 * 1.0)
+            bones[f"{prefix}ThumbProximal"] = quat_from_axis_angle(thumb_axis, tc1 * 0.95)
+            bones[f"{prefix}ThumbDistal"] = quat_from_axis_angle(thumb_axis, tc2 * 1.05)
 
-        return bones
+        return bones, detected_hands
 
 
 def read_exact(stream, n: int) -> bytes | None:
@@ -520,6 +603,69 @@ def mirror_arkit_name(name: str) -> str:
     if name.endswith("Right"):
         return name[:-5] + "Left"
     return name
+
+
+def build_debug_payload(
+    face_lms, pose_res, detected_hands, mouth_shown: float, tracker_fps: float
+) -> dict:
+    face_pts: list[list[float]] = []
+    eye_pts: list[list[float]] = []
+    lip_pts: list[list[float]] = []
+    if face_lms:
+        n = len(face_lms)
+        for i in FACE_OVAL_IDX:
+            if i < n:
+                face_pts.append([round(float(face_lms[i].x), 4), round(float(face_lms[i].y), 4)])
+        for i in EYE_IDX:
+            if i < n:
+                eye_pts.append([round(float(face_lms[i].x), 4), round(float(face_lms[i].y), 4)])
+        for i in LIP_IDX:
+            if i < n:
+                lip_pts.append([round(float(face_lms[i].x), 4), round(float(face_lms[i].y), 4)])
+
+    pose_lines: list[list[float]] = []
+    if pose_res and pose_res.pose_landmarks:
+        plm = pose_res.pose_landmarks[0]
+        for a, b in POSE_EDGES:
+            if getattr(plm[a], "visibility", 0.0) > 0.45 and getattr(plm[b], "visibility", 0.0) > 0.45:
+                pose_lines.append([
+                    round(float(plm[a].x), 4), round(float(plm[a].y), 4),
+                    round(float(plm[b].x), 4), round(float(plm[b].y), 4),
+                ])
+
+    hand_lines: list[list[float]] = []
+    for _, (hlm, _, _) in detected_hands.items():
+        for a, b in HAND_EDGES:
+            hand_lines.append([
+                round(float(hlm[a].x), 4), round(float(hlm[a].y), 4),
+                round(float(hlm[b].x), 4), round(float(hlm[b].y), 4),
+            ])
+
+    return {
+        "face_pts": face_pts,
+        "eye_pts": eye_pts,
+        "lip_pts": lip_pts,
+        "pose_lines": pose_lines,
+        "hand_lines": hand_lines,
+        "mouth_shown": round(float(mouth_shown), 3),
+        "tracker_fps": round(float(tracker_fps), 1),
+        "hands_detected": len(detected_hands),
+    }
+
+
+def compute_mouth_shown(face_lms, detected_hands) -> float:
+    if not face_lms or not detected_hands or len(face_lms) < 264:
+        return 1.0
+    mx = 0.5 * (face_lms[13].x + face_lms[14].x)
+    my = 0.5 * (face_lms[13].y + face_lms[14].y)
+    iod = max(math.hypot(face_lms[33].x - face_lms[263].x, face_lms[33].y - face_lms[263].y), 0.04)
+    min_dist = 999.0
+    for _, (hlm, _, _) in detected_hands.items():
+        for i in (0, 4, 8, 9, 12, 16, 20):
+            d = math.hypot(hlm[i].x - mx, hlm[i].y - my) / iod
+            if d < min_dist:
+                min_dist = d
+    return smoothstep(min_dist, 0.38, 0.82)
 
 
 def main() -> None:
@@ -578,22 +724,28 @@ def main() -> None:
     stdout = sys.stdout
     start_t = time.monotonic()
     last_ts = 0
+    prev_t = start_t
+    fps_ema = 30.0
 
     try:
         while True:
-            hdr = read_exact(stdin, 8)
+            hdr = read_exact(stdin, 12)
             if hdr is None:
                 break
-            w, h = struct.unpack("<II", hdr)
+            w, h, flags = struct.unpack("<III", hdr)
             if w == 0 or h == 0 or w > 4096 or h > 4096:
                 break
             raw = read_exact(stdin, w * h * 3)
             if raw is None:
                 break
+            debug_on = bool(flags & 1)
 
             rgb = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             now = time.monotonic()
+            dt = max(now - prev_t, 1e-3)
+            prev_t = now
+            fps_ema = fps_ema * 0.85 + (1.0 / dt) * 0.15
             t_sec = now - start_t
             ts = max(last_ts + 1, int(t_sec * 1000))
             last_ts = ts
@@ -604,30 +756,64 @@ def main() -> None:
             pose_res = pose_fut.result() if pose_fut is not None else None
             hand_res = hand_fut.result() if hand_fut is not None else None
 
-            bone_rotations = kin.solve_body_and_hands(pose_res, hand_res, t_sec)
+            face_lms = res.face_landmarks[0] if res.face_landmarks else None
+            face_span = 0.22
+            if face_lms and len(face_lms) > 263:
+                face_span = max(
+                    0.06,
+                    math.hypot(face_lms[33].x - face_lms[263].x, face_lms[33].y - face_lms[263].y) * 2.2,
+                )
+
+            bone_rotations, detected_hands = kin.solve_body_and_hands(
+                pose_res, hand_res, t_sec, face_span
+            )
 
             if not res.face_blendshapes or not res.facial_transformation_matrixes:
                 out = {"detected": bool(bone_rotations), "bone_rotations": bone_rotations}
+                if debug_on:
+                    out["debug"] = build_debug_payload(face_lms, pose_res, detected_hands, 1.0, fps_ema)
                 stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
                 stdout.flush()
                 continue
 
             b = {c.category_name: float(c.score) for c in res.face_blendshapes[0]}
             mat = np.asarray(res.facial_transformation_matrixes[0], dtype=np.float64)
-            yaw, pitch, roll, tx, ty = matrix_to_euler(mat)
+            raw_yaw, raw_pitch, raw_roll, tx, ty = matrix_to_euler(mat)
 
-            yaw = kin.head_filters["yaw"].filter(float(np.clip(-yaw * 1.12, -0.85, 0.85)), t_sec)
-            pitch = kin.head_filters["pitch"].filter(float(np.clip(pitch * 1.08, -0.65, 0.65)), t_sec)
-            roll = kin.head_filters["roll"].filter(float(np.clip(-roll * 1.08, -0.65, 0.65)), t_sec)
-            head_x = kin.head_filters["x"].filter(float(-tx), t_sec)
-            head_y = kin.head_filters["y"].filter(float(ty), t_sec)
+            yaw = float(np.clip(-raw_yaw * 1.15, -0.90, 0.90))
+            pitch = float(np.clip(raw_pitch * 1.10, -0.70, 0.70))
+            roll = float(np.clip(-raw_roll * 1.08, -0.68, 0.68))
+            head_x = float(-tx)
+            head_y = float(ty)
 
-            jaw = b.get("jawOpen", 0.0)
-            funnel = b.get("mouthFunnel", 0.0)
-            pucker = b.get("mouthPucker", 0.0)
-            smile = 0.5 * (b.get("mouthSmileLeft", 0.0) + b.get("mouthSmileRight", 0.0))
-            frown = 0.5 * (b.get("mouthFrownLeft", 0.0) + b.get("mouthFrownRight", 0.0))
-            stretch = 0.5 * (b.get("mouthStretchLeft", 0.0) + b.get("mouthStretchRight", 0.0))
+            mouth_shown = compute_mouth_shown(face_lms, detected_hands)
+
+            bl_raw = remap(b.get("eyeBlinkRight", 0.0), 0.14, 0.58)
+            br_raw = remap(b.get("eyeBlinkLeft", 0.0), 0.14, 0.58)
+            yaw_deg = abs(math.degrees(yaw))
+            side_on = smoothstep(yaw_deg, 24.0, 38.0)
+            if side_on > 0.0:
+                near = bl_raw if yaw < 0.0 else br_raw
+                bl_raw = bl_raw * (1.0 - side_on) + near * side_on
+                br_raw = br_raw * (1.0 - side_on) + near * side_on
+            alone = smoothstep(abs(bl_raw - br_raw), 0.20, 0.38)
+            mid_blink = 0.5 * (bl_raw + br_raw)
+            blink_left = bl_raw * alone + mid_blink * (1.0 - alone)
+            blink_right = br_raw * alone + mid_blink * (1.0 - alone)
+
+            lip_gap_norm = 0.08
+            if face_lms and len(face_lms) > 263:
+                iod = max(math.hypot(face_lms[33].x - face_lms[263].x, face_lms[33].y - face_lms[263].y), 0.04)
+                lip_gap_norm = math.hypot(face_lms[13].x - face_lms[14].x, face_lms[13].y - face_lms[14].y) / iod
+
+            jaw = b.get("jawOpen", 0.0) * mouth_shown
+            if lip_gap_norm < 0.022 and jaw < 0.32:
+                jaw *= 0.25
+            funnel = b.get("mouthFunnel", 0.0) * mouth_shown
+            pucker = b.get("mouthPucker", 0.0) * mouth_shown
+            smile = 0.5 * (b.get("mouthSmileLeft", 0.0) + b.get("mouthSmileRight", 0.0)) * mouth_shown
+            frown = 0.5 * (b.get("mouthFrownLeft", 0.0) + b.get("mouthFrownRight", 0.0)) * mouth_shown
+            stretch = 0.5 * (b.get("mouthStretchLeft", 0.0) + b.get("mouthStretchRight", 0.0)) * mouth_shown
             brow_down = 0.5 * (b.get("browDownLeft", 0.0) + b.get("browDownRight", 0.0))
             brow_up = b.get("browInnerUp", 0.0)
             eye_wide = 0.5 * (b.get("eyeWideLeft", 0.0) + b.get("eyeWideRight", 0.0))
@@ -635,18 +821,18 @@ def main() -> None:
             gaze_x_raw = (
                 (b.get("eyeLookOutRight", 0.0) - b.get("eyeLookInRight", 0.0))
                 + (b.get("eyeLookInLeft", 0.0) - b.get("eyeLookOutLeft", 0.0))
-            ) * 0.65
+            ) * 0.72
             gaze_y_raw = (
                 (b.get("eyeLookUpLeft", 0.0) + b.get("eyeLookUpRight", 0.0))
                 - (b.get("eyeLookDownLeft", 0.0) + b.get("eyeLookDownRight", 0.0))
-            ) * 0.65
-            gaze_x = kin.head_filters["gx"].filter(float(np.clip(-gaze_x_raw, -1.0, 1.0)), t_sec)
-            gaze_y = kin.head_filters["gy"].filter(float(np.clip(gaze_y_raw, -1.0, 1.0)), t_sec)
+            ) * 0.72
+            gaze_x = float(np.clip(-gaze_x_raw, -1.0, 1.0))
+            gaze_y = float(np.clip(gaze_y_raw, -1.0, 1.0))
 
-            mouth_aa = remap(jaw, 0.04, 0.50)
-            mouth_oh = clamp01(remap(funnel, 0.06, 0.45) * 0.9 + mouth_aa * 0.15)
-            mouth_ou = remap(pucker, 0.08, 0.55)
-            mouth_ee = clamp01(remap(stretch, 0.08, 0.5) * 0.8 + remap(smile, 0.25, 0.75) * 0.35)
+            mouth_aa = remap(jaw, 0.03, 0.46)
+            mouth_oh = clamp01(remap(funnel, 0.05, 0.42) * 0.9 + mouth_aa * 0.15)
+            mouth_ou = remap(pucker, 0.07, 0.50)
+            mouth_ee = clamp01(remap(stretch, 0.07, 0.46) * 0.85 + remap(smile, 0.22, 0.70) * 0.35)
             mouth_ih = remap(
                 0.25
                 * (
@@ -654,9 +840,10 @@ def main() -> None:
                     + b.get("mouthUpperUpRight", 0.0)
                     + b.get("mouthLowerDownLeft", 0.0)
                     + b.get("mouthLowerDownRight", 0.0)
-                ),
-                0.08,
-                0.48,
+                )
+                * mouth_shown,
+                0.06,
+                0.44,
             )
 
             arkit = {}
@@ -664,34 +851,46 @@ def main() -> None:
                 if k == "_neutral" or v <= 0.002:
                     continue
                 mk = mirror_arkit_name(k)
-                if mk.startswith("eyeBlink"):
-                    arkit[mk] = remap(v, 0.16, 0.62)
+                if mk == "eyeBlinkLeft":
+                    val = blink_left
+                elif mk == "eyeBlinkRight":
+                    val = blink_right
                 else:
-                    arkit[mk] = clamp01(v)
+                    gain = ARKIT_GAINS.get(mk, 1.12)
+                    val = clamp01(v * gain)
+                    if mk in MOUTH_ARKIT_KEYS:
+                        val *= mouth_shown
+                if val > 0.003:
+                    arkit[mk] = round(val, 4)
+            if lip_gap_norm < 0.022 and arkit.get("jawOpen", 0.0) < 0.35:
+                arkit["mouthClose"] = max(arkit.get("mouthClose", 0.0), 0.55)
+                arkit["jawOpen"] = round(arkit.get("jawOpen", 0.0) * 0.25, 4)
 
             out = {
                 "detected": True,
-                "head_yaw": yaw,
-                "head_pitch": pitch,
-                "head_roll": roll,
-                "head_x": head_x,
-                "head_y": head_y,
-                "eye_gaze_x": gaze_x,
-                "eye_gaze_y": gaze_y,
-                "blink_left": remap(b.get("eyeBlinkRight", 0.0), 0.16, 0.62),
-                "blink_right": remap(b.get("eyeBlinkLeft", 0.0), 0.16, 0.62),
-                "mouth_aa": mouth_aa,
-                "mouth_ih": mouth_ih,
-                "mouth_ou": mouth_ou,
-                "mouth_ee": mouth_ee,
-                "mouth_oh": mouth_oh,
-                "happy": remap(smile, 0.28, 0.78),
-                "angry": remap(brow_down, 0.22, 0.68),
-                "sad": remap(frown * 0.7 + brow_up * 0.35, 0.22, 0.68),
-                "surprised": remap(brow_up * 0.55 + eye_wide * 0.45, 0.24, 0.72),
+                "head_yaw": round(yaw, 4),
+                "head_pitch": round(pitch, 4),
+                "head_roll": round(roll, 4),
+                "head_x": round(head_x, 4),
+                "head_y": round(head_y, 4),
+                "eye_gaze_x": round(gaze_x, 4),
+                "eye_gaze_y": round(gaze_y, 4),
+                "blink_left": round(blink_left, 4),
+                "blink_right": round(blink_right, 4),
+                "mouth_aa": round(mouth_aa, 4),
+                "mouth_ih": round(mouth_ih, 4),
+                "mouth_ou": round(mouth_ou, 4),
+                "mouth_ee": round(mouth_ee, 4),
+                "mouth_oh": round(mouth_oh, 4),
+                "happy": round(remap(smile, 0.22, 0.72), 4),
+                "angry": round(remap(brow_down, 0.18, 0.62), 4),
+                "sad": round(remap(frown * 0.7 + brow_up * 0.35, 0.18, 0.62), 4),
+                "surprised": round(remap(brow_up * 0.55 + eye_wide * 0.45, 0.20, 0.66), 4),
                 "arkit": arkit,
                 "bone_rotations": bone_rotations,
             }
+            if debug_on:
+                out["debug"] = build_debug_payload(face_lms, pose_res, detected_hands, mouth_shown, fps_ema)
             stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
             stdout.flush()
     finally:

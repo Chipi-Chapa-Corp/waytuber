@@ -225,7 +225,7 @@ fn run_camera_loop(
         "device.class" => "video/capture",
         "node.virtual" => "true",
         "node.pause-on-idle" => "false",
-        "priority.session" => "1000",
+        "priority.session" => "500",
     };
 
     let stream = pw::stream::StreamRc::new(core, &config.node_name, props)?;
