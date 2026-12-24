@@ -23,6 +23,8 @@ pub struct TrackingCombiner {
     pose_steady: [Steady; 7],
     arkit_steady: BTreeMap<String, Steady>,
     calibrator: RestingCalibrator,
+    pose_zero: [f32; 5],
+    pending_pose_zero: bool,
 }
 
 impl TrackingCombiner {
@@ -35,11 +37,14 @@ impl TrackingCombiner {
             pose_steady: [Steady::default(); 7],
             arkit_steady: BTreeMap::new(),
             calibrator: RestingCalibrator::default(),
+            pose_zero: [0.0; 5],
+            pending_pose_zero: false,
         }
     }
 
     pub fn recalibrate(&mut self) {
         self.calibrator.reset();
+        self.pending_pose_zero = true;
     }
 
     pub fn update(
@@ -70,11 +75,15 @@ impl TrackingCombiner {
 
         if cfg.camera_portal_enabled && input.face.detected {
             let f = &input.face;
-            target.head_yaw = f.head_yaw;
-            target.head_pitch = f.head_pitch;
-            target.head_roll = f.head_roll;
-            target.head_x = f.head_x;
-            target.head_y = f.head_y;
+            if self.pending_pose_zero {
+                self.pose_zero = [f.head_yaw, f.head_pitch, f.head_roll, f.head_x, f.head_y];
+                self.pending_pose_zero = false;
+            }
+            target.head_yaw = (f.head_yaw - self.pose_zero[0]).clamp(-0.95, 0.95);
+            target.head_pitch = (f.head_pitch - self.pose_zero[1]).clamp(-0.75, 0.75);
+            target.head_roll = (f.head_roll - self.pose_zero[2]).clamp(-0.70, 0.70);
+            target.head_x = (f.head_x - self.pose_zero[3]).clamp(-1.0, 1.0);
+            target.head_y = (f.head_y - self.pose_zero[4]).clamp(-1.0, 1.0);
             target.eye_gaze_x = f.eye_gaze_x;
             target.eye_gaze_y = f.eye_gaze_y;
             target.blink_left = f.blink_left;

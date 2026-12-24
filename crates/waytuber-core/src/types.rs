@@ -369,6 +369,8 @@ pub struct TrackingStatus {
     pub vmc_packets_received: u64,
     pub camera_portal_active: bool,
     #[serde(default)]
+    pub face_detected: bool,
+    #[serde(default)]
     pub active_camera_device: Option<String>,
     pub talking: bool,
 }

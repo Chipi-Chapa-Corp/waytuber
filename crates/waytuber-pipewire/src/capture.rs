@@ -37,6 +37,10 @@ impl PortalCameraTelemetry {
         self.active.load(Ordering::Relaxed)
     }
 
+    pub fn face_detected(&self) -> bool {
+        self.sample.lock().map(|g| g.detected).unwrap_or(false)
+    }
+
     pub fn set_debug_enabled(&self, enabled: bool) {
         self.debug_enabled.store(enabled, Ordering::Relaxed);
         if !enabled {

@@ -56,6 +56,7 @@ trait WaytuberDaemon {
     ) -> zbus::Result<String>;
     fn set_tracking_camera(&self, device: &str) -> zbus::Result<String>;
     fn set_debug_overlay(&self, enabled: bool) -> zbus::Result<String>;
+    fn recalibrate(&self) -> zbus::Result<String>;
     fn set_notifications_enabled(&self, enabled: bool) -> zbus::Result<bool>;
     fn snapshot(&self, path: &str) -> zbus::Result<String>;
     fn bind_global_shortcuts(&self) -> zbus::Result<String>;
@@ -233,6 +234,7 @@ enum TrackingAction {
         #[arg(value_enum)]
         state: ToggleState,
     },
+    Calibrate,
     Idle {
         #[arg(value_enum)]
         state: ToggleState,
@@ -676,6 +678,11 @@ async fn main() -> Result<()> {
             }
             TrackingAction::Debug { state } => {
                 let raw = proxy.set_debug_overlay(state.as_bool()).await?;
+                let st: DaemonStatus = serde_json::from_str(&raw)?;
+                print_status(&st, cli.json)?;
+            }
+            TrackingAction::Calibrate => {
+                let raw = proxy.recalibrate().await?;
                 let st: DaemonStatus = serde_json::from_str(&raw)?;
                 print_status(&st, cli.json)?;
             }

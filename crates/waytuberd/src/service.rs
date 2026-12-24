@@ -34,6 +34,7 @@ enum RenderCommand {
         path: PathBuf,
         reply: std::sync::mpsc::Sender<Result<String>>,
     },
+    Recalibrate,
     Shutdown,
 }
 
@@ -280,6 +281,7 @@ impl DaemonController {
                 vmc_listening: self.vmc_state.is_listening(),
                 vmc_packets_received: vmc_snap.packets_received,
                 camera_portal_active: self.portal_cam_telemetry.is_active(),
+                face_detected: self.portal_cam_telemetry.face_detected(),
                 active_camera_device: self.portal_cam_telemetry.active_device(),
                 talking: self.metrics.talking.load(Ordering::Relaxed),
             },
@@ -585,6 +587,11 @@ impl DaemonController {
         Ok(status)
     }
 
+    pub async fn recalibrate(&self) -> Result<DaemonStatus> {
+        let _ = self.render_tx.send(RenderCommand::Recalibrate);
+        self.set_pose(PoseOverride::default()).await
+    }
+
     pub async fn try_hotplug_camera(&self) {
         let (want, preferred) = {
             let mut inner = self.inner.lock().await;
@@ -768,6 +775,9 @@ fn spawn_render_thread(
                             });
                             let _ = reply.send(res);
                         }
+                        RenderCommand::Recalibrate => {
+                            combiner.recalibrate();
+                        }
                         RenderCommand::Shutdown => return,
                     }
                 }
@@ -808,6 +818,9 @@ fn spawn_render_thread(
                                     Ok(path.to_string_lossy().into_owned())
                                 });
                                 let _ = reply.send(res);
+                            }
+                            RenderCommand::Recalibrate => {
+                                combiner.recalibrate();
                             }
                             RenderCommand::Shutdown => return,
                         },
@@ -1047,11 +1060,12 @@ impl WaytuberDbus {
     }
 
     async fn reset_pose(&self) -> fdo::Result<String> {
-        let st = self
-            .controller
-            .set_pose(PoseOverride::default())
-            .await
-            .map_err(to_fdo_err)?;
+        let st = self.controller.recalibrate().await.map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn recalibrate(&self) -> fdo::Result<String> {
+        let st = self.controller.recalibrate().await.map_err(to_fdo_err)?;
         serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
     }
 
