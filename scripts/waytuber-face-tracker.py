@@ -432,15 +432,15 @@ class BodyKinematicsTracker:
         if hand_res and hand_res.hand_landmarks and hand_res.hand_world_landmarks:
             for idx, (hlm, hwlm) in enumerate(zip(hand_res.hand_landmarks, hand_res.hand_world_landmarks)):
                 wrist_2d = hlm[0]
-                if not in_frame(wrist_2d, 0.015):
+                if not in_frame(wrist_2d, -0.04):
                     continue
                 conf = 1.0
                 if hand_res.handedness and idx < len(hand_res.handedness) and hand_res.handedness[idx]:
                     conf = float(getattr(hand_res.handedness[idx][0], "score", 1.0))
-                if conf < 0.60:
+                if conf < 0.45:
                     continue
                 palm_span = math.hypot(hlm[9].x - hlm[0].x, hlm[9].y - hlm[0].y)
-                if palm_span < max(0.03, face_span * 0.16) or palm_span > max(0.55, face_span * 2.2):
+                if palm_span < max(0.022, face_span * 0.13) or palm_span > max(0.65, face_span * 2.6):
                     continue
 
                 prefix = None
@@ -464,7 +464,7 @@ class BodyKinematicsTracker:
         for prefix in ("left", "right"):
             if prefix not in detected_hands and prefix in self.last_hands:
                 hlm, hwlm, wrist_2d, seen_t = self.last_hands[prefix]
-                if t_sec - seen_t <= 0.16:
+                if t_sec - seen_t <= 0.22:
                     detected_hands[prefix] = (hlm, hwlm, wrist_2d)
                 else:
                     del self.last_hands[prefix]
@@ -484,8 +484,8 @@ class BodyKinematicsTracker:
                 vis_sh = getattr(ilm[sh_idx], "visibility", 0.0)
                 vis_el = getattr(ilm[el_idx], "visibility", 0.0)
                 vis_wr = getattr(ilm[wr_idx], "visibility", 0.0)
-                el_ok = vis_sh >= 0.55 and vis_el >= 0.55 and in_frame(ilm[el_idx], 0.025)
-                wr_ok = vis_wr >= 0.55 and in_frame(ilm[wr_idx], 0.025)
+                el_ok = vis_sh >= 0.42 and vis_el >= 0.42 and in_frame(ilm[el_idx], -0.06)
+                wr_ok = vis_wr >= 0.42 and in_frame(ilm[wr_idx], -0.06)
 
                 if el_ok:
                     upper_vec = pose_to_vrm_vec(wlm[sh_idx], wlm[el_idx])
@@ -709,9 +709,9 @@ def main() -> None:
                 base_options=mp_python.BaseOptions(model_asset_path=hand_path),
                 running_mode=vision.RunningMode.VIDEO,
                 num_hands=2,
-                min_hand_detection_confidence=0.55,
-                min_hand_presence_confidence=0.55,
-                min_tracking_confidence=0.55,
+                min_hand_detection_confidence=0.42,
+                min_hand_presence_confidence=0.42,
+                min_tracking_confidence=0.42,
             )
         )
         if hand_path

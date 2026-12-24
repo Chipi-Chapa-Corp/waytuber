@@ -268,8 +268,7 @@ fn run_face_tracker_worker(slot: Arc<LatestFrameSlot>, telemetry: Arc<PortalCame
     while let Some((w, h, rgb)) = slot.take() {
         let debug_on = telemetry.debug_enabled();
         if debug_on {
-            let (tw, th, thumb) = downsample_rgb_half(w as usize, h as usize, &rgb);
-            telemetry.update_debug_frame(tw, th, thumb);
+            telemetry.update_debug_frame(w, h, rgb.clone());
         }
         let flags: u32 = if debug_on { 1 } else { 0 };
         let mut hdr = [0u8; 12];
@@ -422,12 +421,14 @@ fn run_capture_loop(
     }
 
     let stream = pw::stream::StreamBox::new(&core, "waytuber-portal-tracker", props)?;
-    let width_cell = Rc::new(Cell::new(640u32));
-    let height_cell = Rc::new(Cell::new(480u32));
+    let width_cell = Rc::new(Cell::new(1280u32));
+    let height_cell = Rc::new(Cell::new(720u32));
     let format_cell = Rc::new(Cell::new(spa::param::video::VideoFormat::YUY2));
+    let mjpg_cell = Rc::new(Cell::new(false));
     let width_cb = width_cell.clone();
     let height_cb = height_cell.clone();
     let format_cb = format_cell.clone();
+    let mjpg_cb = mjpg_cell.clone();
     let tele_state = telemetry.clone();
 
     let _listener = stream
@@ -443,23 +444,34 @@ fn run_capture_loop(
                 return;
             }
             if let Some(param) = param {
-                let mut info = spa::param::video::VideoInfoRaw::new();
-                if info.parse(param).is_ok() {
-                    let s = info.size();
-                    if s.width > 0 && s.height > 0 {
-                        width_cb.set(s.width);
-                        height_cb.set(s.height);
-                    }
-                    format_cb.set(info.format());
-                    tracing::info!(
-                        width = s.width,
-                        height = s.height,
-                        format = ?info.format(),
-                        "Portal camera tracker format negotiated"
-                    );
+                let is_mjpg = spa::param::format_utils::parse_format(param)
+                    .map(|(_, sub)| sub == spa::param::format::MediaSubtype::Mjpg)
+                    .unwrap_or(false);
+                mjpg_cb.set(is_mjpg);
+                if is_mjpg {
+                    tracing::info!("Portal camera tracker format negotiated format=MJPG");
                     let buf_pod = build_capture_buffers_pod();
                     let mut params = [Pod::from_bytes(&buf_pod).expect("valid capture buffers pod")];
                     let _ = stream.update_params(&mut params);
+                } else {
+                    let mut info = spa::param::video::VideoInfoRaw::new();
+                    if info.parse(param).is_ok() {
+                        let s = info.size();
+                        if s.width > 0 && s.height > 0 {
+                            width_cb.set(s.width);
+                            height_cb.set(s.height);
+                        }
+                        format_cb.set(info.format());
+                        tracing::info!(
+                            width = s.width,
+                            height = s.height,
+                            format = ?info.format(),
+                            "Portal camera tracker format negotiated"
+                        );
+                        let buf_pod = build_capture_buffers_pod();
+                        let mut params = [Pod::from_bytes(&buf_pod).expect("valid capture buffers pod")];
+                        let _ = stream.update_params(&mut params);
+                    }
                 }
             }
         })
@@ -471,9 +483,21 @@ fn run_capture_loop(
             if datas.is_empty() {
                 return;
             }
+            let chunk = datas[0].chunk();
+            let offset = chunk.offset() as usize;
+            let size = chunk.size() as usize;
             let Some(raw) = datas[0].data() else {
                 return;
             };
+            if mjpg_cell.get() {
+                let end = offset.saturating_add(size).min(raw.len());
+                if end > offset {
+                    if let Some((dw, dh, rgb)) = decode_mjpg_to_rgb(&raw[offset..end]) {
+                        frame_slot.publish(dw, dh, rgb);
+                    }
+                }
+                return;
+            }
             let w = width_cell.get() as usize;
             let h = height_cell.get() as usize;
             let fmt = format_cell.get();
@@ -483,7 +507,53 @@ fn run_capture_loop(
         })
         .register()?;
 
-    let obj = spa::pod::object!(
+    let mjpg_obj = spa::pod::object!(
+        spa::utils::SpaTypes::ObjectParamFormat,
+        spa::param::ParamType::EnumFormat,
+        spa::pod::property!(
+            spa::param::format::FormatProperties::MediaType,
+            Id,
+            spa::param::format::MediaType::Video
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::MediaSubtype,
+            Id,
+            spa::param::format::MediaSubtype::Mjpg
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::VideoSize,
+            Choice,
+            Range,
+            Rectangle,
+            spa::utils::Rectangle {
+                width: 1280,
+                height: 720
+            },
+            spa::utils::Rectangle {
+                width: 640,
+                height: 360
+            },
+            spa::utils::Rectangle {
+                width: 1920,
+                height: 1080
+            }
+        ),
+        spa::pod::property!(
+            spa::param::format::FormatProperties::VideoFramerate,
+            Choice,
+            Range,
+            Fraction,
+            spa::utils::Fraction { num: 30, denom: 1 },
+            spa::utils::Fraction { num: 15, denom: 1 },
+            spa::utils::Fraction { num: 60, denom: 1 }
+        )
+    );
+    let mjpg_pod_bytes = PodSerializer::serialize(Cursor::new(Vec::new()), &spa::pod::Value::Object(mjpg_obj))
+        .expect("serializing portal mjpg format pod")
+        .0
+        .into_inner();
+
+    let raw_obj = spa::pod::object!(
         spa::utils::SpaTypes::ObjectParamFormat,
         spa::param::ParamType::EnumFormat,
         spa::pod::property!(
@@ -514,11 +584,11 @@ fn run_capture_loop(
             Rectangle,
             spa::utils::Rectangle {
                 width: 640,
-                height: 480
+                height: 360
             },
             spa::utils::Rectangle {
-                width: 160,
-                height: 120
+                width: 320,
+                height: 180
             },
             spa::utils::Rectangle {
                 width: 1280,
@@ -531,15 +601,18 @@ fn run_capture_loop(
             Range,
             Fraction,
             spa::utils::Fraction { num: 30, denom: 1 },
-            spa::utils::Fraction { num: 1, denom: 1 },
+            spa::utils::Fraction { num: 15, denom: 1 },
             spa::utils::Fraction { num: 60, denom: 1 }
         )
     );
-    let pod_bytes = PodSerializer::serialize(Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
-        .expect("serializing portal capture format pod")
+    let raw_pod_bytes = PodSerializer::serialize(Cursor::new(Vec::new()), &spa::pod::Value::Object(raw_obj))
+        .expect("serializing portal raw format pod")
         .0
         .into_inner();
-    let mut params = [Pod::from_bytes(&pod_bytes).expect("valid portal capture pod")];
+    let mut params = [
+        Pod::from_bytes(&mjpg_pod_bytes).expect("valid mjpg pod"),
+        Pod::from_bytes(&raw_pod_bytes).expect("valid raw pod"),
+    ];
 
     stream.connect(
         spa::utils::Direction::Input,
@@ -625,22 +698,35 @@ fn convert_to_downsampled_rgb(
     Some((dw as u32, dh as u32, rgb))
 }
 
-fn downsample_rgb_half(w: usize, h: usize, rgb: &[u8]) -> (u32, u32, Vec<u8>) {
-    if w <= 320 || h <= 240 {
-        return (w as u32, h as u32, rgb.to_vec());
-    }
-    let step = (w / 320).max(1);
-    let tw = w / step;
-    let th = h / step;
-    let mut out = Vec::with_capacity(tw * th * 3);
-    for y in (0..h).step_by(step).take(th) {
-        let row = y * w * 3;
-        for x in (0..w).step_by(step).take(tw) {
-            let idx = row + x * 3;
-            out.extend_from_slice(&rgb[idx..idx + 3]);
+fn decode_mjpg_to_rgb(jpeg: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+        .ok()?
+        .to_rgb8();
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let raw = img.into_raw();
+    if w >= 960 && h >= 540 {
+        let dw = w / 2;
+        let dh = h / 2;
+        let mut out = Vec::with_capacity(dw * dh * 3);
+        for y in 0..dh {
+            let r0 = (y * 2) * w * 3;
+            let r1 = (y * 2 + 1) * w * 3;
+            for x in 0..dw {
+                let c0 = x * 2 * 3;
+                let c1 = (x * 2 + 1) * 3;
+                for ch in 0..3 {
+                    let sum = raw[r0 + c0 + ch] as u16
+                        + raw[r0 + c1 + ch] as u16
+                        + raw[r1 + c0 + ch] as u16
+                        + raw[r1 + c1 + ch] as u16;
+                    out.push((sum >> 2) as u8);
+                }
+            }
         }
+        return Some((dw as u32, dh as u32, out));
     }
-    (tw as u32, th as u32, out)
+    Some((w as u32, h as u32, raw))
 }
 
 fn build_capture_buffers_pod() -> Vec<u8> {
