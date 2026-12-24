@@ -255,7 +255,35 @@ def solve_upper_arm_basis(upper_vec: np.ndarray, lower_vec: np.ndarray | None, s
     return quat_from_rot_matrix(rot)
 
 
+def push_out_body_capsules(wrist_rel: np.ndarray, side: float) -> np.ndarray:
+    shoulder_world = np.array([0.16 * side, 0.0, 0.0], dtype=np.float64)
+    p = shoulder_world + wrist_rel
+
+    head_c = np.array([0.0, 0.21, 0.01], dtype=np.float64)
+    head_r = 0.135
+    dh = p - head_c
+    dist_h = float(np.linalg.norm(dh))
+    if dist_h < head_r:
+        n = dh / dist_h if dist_h > 1e-5 else np.array([0.3 * side, 0.0, 1.0], dtype=np.float64)
+        p = head_c + normalize(n) * head_r
+
+    a = np.array([0.0, 0.04, 0.0], dtype=np.float64)
+    b = np.array([0.0, -0.34, 0.0], dtype=np.float64)
+    ab = b - a
+    t = float(np.clip(np.dot(p - a, ab) / np.dot(ab, ab), 0.0, 1.0))
+    closest = a + ab * t
+    torso_r = 0.155
+    dt = p - closest
+    dist_t = float(np.linalg.norm(dt))
+    if dist_t < torso_r:
+        n = dt / dist_t if dist_t > 1e-5 else np.array([0.2 * side, 0.0, 1.0], dtype=np.float64)
+        p = closest + normalize(n) * torso_r
+
+    return p - shoulder_world
+
+
 def solve_two_bone_arm_ik(target_rel: np.ndarray, side: float, l1: float = 0.26, l2: float = 0.22) -> tuple[np.ndarray, np.ndarray]:
+    target_rel = push_out_body_capsules(target_rel, side)
     dist = float(np.linalg.norm(target_rel))
     max_reach = (l1 + l2) * 0.96
     min_reach = abs(l1 - l2) + 0.04
@@ -486,6 +514,14 @@ def read_exact(stream, n: int) -> bytes | None:
     return b"".join(chunks)
 
 
+def mirror_arkit_name(name: str) -> str:
+    if name.endswith("Left"):
+        return name[:-4] + "Right"
+    if name.endswith("Right"):
+        return name[:-5] + "Left"
+    return name
+
+
 def main() -> None:
     face_path = find_asset("face_landmarker.task", "WAYTUBER_FACE_MODEL")
     if not face_path:
@@ -623,6 +659,16 @@ def main() -> None:
                 0.48,
             )
 
+            arkit = {}
+            for k, v in b.items():
+                if k == "_neutral" or v <= 0.002:
+                    continue
+                mk = mirror_arkit_name(k)
+                if mk.startswith("eyeBlink"):
+                    arkit[mk] = remap(v, 0.16, 0.62)
+                else:
+                    arkit[mk] = clamp01(v)
+
             out = {
                 "detected": True,
                 "head_yaw": yaw,
@@ -643,6 +689,7 @@ def main() -> None:
                 "angry": remap(brow_down, 0.22, 0.68),
                 "sad": remap(frown * 0.7 + brow_up * 0.35, 0.22, 0.68),
                 "surprised": remap(brow_up * 0.55 + eye_wide * 0.45, 0.24, 0.72),
+                "arkit": arkit,
                 "bone_rotations": bone_rotations,
             }
             stdout.write(json.dumps(out, separators=(",", ":")) + "\n")

@@ -1,4 +1,5 @@
 use crate::idle::IdleAnimator;
+use crate::steady::{NoiseFloor, RestingCalibrator, Steady};
 use crate::vmc::VmcSnapshot;
 use glam::Quat;
 use std::collections::BTreeMap;
@@ -19,6 +20,9 @@ pub struct TrackingCombiner {
     current: TrackingFrame,
     talk_hold_sec: f32,
     bone_hold: BTreeMap<String, f32>,
+    pose_steady: [Steady; 7],
+    arkit_steady: BTreeMap<String, Steady>,
+    calibrator: RestingCalibrator,
 }
 
 impl TrackingCombiner {
@@ -28,7 +32,14 @@ impl TrackingCombiner {
             current: TrackingFrame::default(),
             talk_hold_sec: 0.0,
             bone_hold: BTreeMap::new(),
+            pose_steady: [Steady::default(); 7],
+            arkit_steady: BTreeMap::new(),
+            calibrator: RestingCalibrator::default(),
         }
+    }
+
+    pub fn recalibrate(&mut self) {
+        self.calibrator.reset();
     }
 
     pub fn update(
@@ -92,6 +103,27 @@ impl TrackingCombiner {
             if f.surprised > 0.02 {
                 target.expressions.insert("surprised".into(), f.surprised);
             }
+            if !f.arkit.is_empty() {
+                let calm_face = f.mouth_aa < 0.14
+                    && f.happy < 0.25
+                    && f.angry < 0.25
+                    && f.surprised < 0.25
+                    && f.head_yaw.abs() < 0.35
+                    && f.head_pitch.abs() < 0.30;
+                self.calibrator.advance(dt, calm_face);
+                for (name, &raw) in &f.arkit {
+                    let cal = self.calibrator.calibrate_channel(name, raw, dt, calm_face);
+                    if cal > 0.002 {
+                        target.arkit.insert(name.clone(), cal);
+                    }
+                }
+                let jaw = target.arkit.get("jawOpen").copied().unwrap_or(0.0);
+                let close = target.arkit.get("mouthClose").copied().unwrap_or(0.0);
+                if close > 0.05 && jaw < 0.45 {
+                    let closed_jaw = (jaw - close * 0.65).max(0.0);
+                    target.arkit.insert("jawOpen".into(), closed_jaw);
+                }
+            }
             for (bone, &rot) in &f.bone_rotations {
                 target.bone_rotations.insert(bone.clone(), rot);
             }
@@ -127,15 +159,28 @@ impl TrackingCombiner {
                 .max(target.mouth_ou * 0.7);
 
             for (name, &val) in b {
-                let norm = match name.as_str() {
-                    "joy" | "happy" => "happy",
-                    "sorrow" | "sad" => "sad",
-                    "angry" => "angry",
-                    "fun" | "relaxed" => "relaxed",
-                    "surprised" => "surprised",
-                    _ => continue,
-                };
-                target.expressions.insert(norm.to_string(), val);
+                match name.as_str() {
+                    "joy" | "happy" => {
+                        target.expressions.insert("happy".into(), val);
+                    }
+                    "sorrow" | "sad" => {
+                        target.expressions.insert("sad".into(), val);
+                    }
+                    "angry" => {
+                        target.expressions.insert("angry".into(), val);
+                    }
+                    "fun" | "relaxed" => {
+                        target.expressions.insert("relaxed".into(), val);
+                    }
+                    "surprised" => {
+                        target.expressions.insert("surprised".into(), val);
+                    }
+                    _ => {
+                        if val > 0.002 {
+                            target.arkit.insert(name.clone(), val.clamp(0.0, 1.0));
+                        }
+                    }
+                }
             }
         }
 
@@ -160,6 +205,14 @@ impl TrackingCombiner {
                     target.mouth_aa = target.mouth_aa.max(level);
                 }
             }
+            if !target.arkit.is_empty() && level > 0.05 {
+                let jaw = target.arkit.entry("jawOpen".into()).or_insert(0.0);
+                *jaw = jaw.max(level * 0.72);
+                if input.mic_zcr < 0.07 {
+                    let f = target.arkit.entry("mouthFunnel".into()).or_insert(0.0);
+                    *f = f.max(level * 0.55);
+                }
+            }
         }
 
         for (expr, &w) in &input.manual_expressions {
@@ -171,13 +224,23 @@ impl TrackingCombiner {
         let alpha_mouth = 1.0 - (-26.0 * dt).exp();
         let alpha_blink = 1.0 - (-32.0 * dt).exp();
 
-        self.current.head_yaw = lerp(self.current.head_yaw, target.head_yaw, alpha_pose);
-        self.current.head_pitch = lerp(self.current.head_pitch, target.head_pitch, alpha_pose);
-        self.current.head_roll = lerp(self.current.head_roll, target.head_roll, alpha_pose);
-        self.current.head_x = lerp(self.current.head_x, target.head_x, alpha_pose);
-        self.current.head_y = lerp(self.current.head_y, target.head_y, alpha_pose);
-        self.current.eye_gaze_x = lerp(self.current.eye_gaze_x, target.eye_gaze_x, alpha_pose);
-        self.current.eye_gaze_y = lerp(self.current.eye_gaze_y, target.eye_gaze_y, alpha_pose);
+        if cfg.camera_portal_enabled && input.face.detected {
+            self.current.head_yaw = self.pose_steady[0].next(target.head_yaw, NoiseFloor::POSE, dt);
+            self.current.head_pitch = self.pose_steady[1].next(target.head_pitch, NoiseFloor::POSE, dt);
+            self.current.head_roll = self.pose_steady[2].next(target.head_roll, NoiseFloor::POSE, dt);
+            self.current.head_x = self.pose_steady[3].next(target.head_x, NoiseFloor::POSE, dt);
+            self.current.head_y = self.pose_steady[4].next(target.head_y, NoiseFloor::POSE, dt);
+            self.current.eye_gaze_x = self.pose_steady[5].next(target.eye_gaze_x, NoiseFloor::BLENDSHAPE, dt);
+            self.current.eye_gaze_y = self.pose_steady[6].next(target.eye_gaze_y, NoiseFloor::BLENDSHAPE, dt);
+        } else {
+            self.current.head_yaw = lerp(self.current.head_yaw, target.head_yaw, alpha_pose);
+            self.current.head_pitch = lerp(self.current.head_pitch, target.head_pitch, alpha_pose);
+            self.current.head_roll = lerp(self.current.head_roll, target.head_roll, alpha_pose);
+            self.current.head_x = lerp(self.current.head_x, target.head_x, alpha_pose);
+            self.current.head_y = lerp(self.current.head_y, target.head_y, alpha_pose);
+            self.current.eye_gaze_x = lerp(self.current.eye_gaze_x, target.eye_gaze_x, alpha_pose);
+            self.current.eye_gaze_y = lerp(self.current.eye_gaze_y, target.eye_gaze_y, alpha_pose);
+        }
         self.current.blink_left = lerp(self.current.blink_left, target.blink_left, alpha_blink);
         self.current.blink_right = lerp(self.current.blink_right, target.blink_right, alpha_blink);
         self.current.mouth_open = lerp(self.current.mouth_open, target.mouth_open, alpha_mouth);
@@ -205,6 +268,32 @@ impl TrackingCombiner {
                 self.current.expressions.remove(&k);
             } else {
                 self.current.expressions.insert(k, next);
+            }
+        }
+
+        let mut arkit_keys: Vec<String> = self.current.arkit.keys().cloned().collect();
+        for k in target.arkit.keys() {
+            if !self.current.arkit.contains_key(k) {
+                arkit_keys.push(k.clone());
+            }
+        }
+        for k in arkit_keys {
+            let tgt = target.arkit.get(&k).copied().unwrap_or(0.0);
+            let floor = if k.starts_with("eyeBlink") {
+                NoiseFloor::BLINK
+            } else {
+                NoiseFloor::BLENDSHAPE
+            };
+            let next = self
+                .arkit_steady
+                .entry(k.clone())
+                .or_default()
+                .next(tgt, floor, dt)
+                .clamp(0.0, 1.0);
+            if next < 0.002 && tgt == 0.0 {
+                self.current.arkit.remove(&k);
+            } else {
+                self.current.arkit.insert(k, next);
             }
         }
 
@@ -314,5 +403,38 @@ mod tests {
         ext.mic_rms = 0.4;
         let frozen = combiner.update(0.2, &cfg, true, &ext);
         assert_eq!(before, *frozen);
+    }
+
+    #[test]
+    fn arkit_passthrough_coordinates_lip_gap_and_mic_fallback() {
+        let mut combiner = TrackingCombiner::new();
+        let mut cfg = TrackingConfig::default();
+        cfg.camera_portal_enabled = true;
+        cfg.mic_enabled = true;
+
+        let mut arkit = BTreeMap::new();
+        arkit.insert("jawOpen".into(), 0.30);
+        arkit.insert("mouthClose".into(), 0.40);
+        arkit.insert("cheekPuff".into(), 0.75);
+        arkit.insert("tongueOut".into(), 0.60);
+
+        let ext = ExternalTrackingInput {
+            mic_rms: 0.0,
+            face: FaceTrackingSample {
+                detected: true,
+                arkit,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut jaw = 1.0;
+        let mut tongue = 0.0;
+        for _ in 0..15 {
+            let f = combiner.update(1.0 / 30.0, &cfg, false, &ext);
+            jaw = f.arkit.get("jawOpen").copied().unwrap_or(0.0);
+            tongue = f.arkit.get("tongueOut").copied().unwrap_or(0.0);
+        }
+        assert!(jaw < 0.15, "mouthClose should suppress moderate jawOpen, got {jaw}");
+        assert!(tongue > 0.45, "tongueOut should pass through uncalibrated, got {tongue}");
     }
 }

@@ -214,6 +214,8 @@ pub struct FaceTrackingSample {
     #[serde(default)]
     pub surprised: f32,
     #[serde(default)]
+    pub arkit: BTreeMap<String, f32>,
+    #[serde(default)]
     pub bone_rotations: BTreeMap<String, [f32; 4]>,
 }
 
@@ -239,6 +241,7 @@ impl Default for FaceTrackingSample {
             angry: 0.0,
             sad: 0.0,
             surprised: 0.0,
+            arkit: BTreeMap::new(),
             bone_rotations: BTreeMap::new(),
         }
     }
@@ -266,6 +269,8 @@ pub struct TrackingFrame {
     pub breath: f32,
     pub body_sway: f32,
     pub expressions: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub arkit: BTreeMap<String, f32>,
     pub bone_rotations: BTreeMap<String, [f32; 4]>,
 }
 
@@ -292,6 +297,7 @@ impl Default for TrackingFrame {
             breath: 0.0,
             body_sway: 0.0,
             expressions: BTreeMap::new(),
+            arkit: BTreeMap::new(),
             bone_rotations: BTreeMap::new(),
         }
     }
