@@ -1,8 +1,12 @@
-use crate::{AvatarBackend, FrameBuffer, RenderContext};
+use crate::extensions::{
+    ClothSim, GpuStrandGroup, JiggleBone, StrandPipeline, parse_waytuber_cloth,
+    parse_waytuber_jiggle, parse_waytuber_strands, step_jiggle_bones,
+};
+use crate::{AvatarBackend, FrameBuffer, RenderContext, RenderTimings};
 use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use waytuber_core::{ModelEntry, ModelKind, PoseOverride, TrackingFrame};
@@ -20,6 +24,15 @@ struct Uniforms {
     camera_pos: vec4<f32>,
     uv_transform: vec4<f32>,
     params: vec4<f32>,
+    pbr_factors: vec4<f32>,
+    emissive: vec4<f32>,
+};
+
+struct MorphEntry {
+    pos: vec3<f32>,
+    target_idx: u32,
+    nrm: vec3<f32>,
+    _pad: u32,
 };
 
 @group(0) @binding(0)
@@ -29,17 +42,33 @@ var<uniform> uniforms: Uniforms;
 var base_tex: texture_2d<f32>;
 
 @group(1) @binding(1)
+var normal_tex: texture_2d<f32>;
+
+@group(1) @binding(2)
+var mr_ao_tex: texture_2d<f32>;
+
+@group(1) @binding(3)
 var base_sampler: sampler;
 
 @group(2) @binding(0)
 var<storage, read> joints: array<mat4x4<f32>>;
 
+@group(3) @binding(0)
+var<storage, read> morph_offsets: array<u32>;
+
+@group(3) @binding(1)
+var<storage, read> morph_entries: array<MorphEntry>;
+
+@group(3) @binding(2)
+var<storage, read> morph_weights: array<f32>;
+
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
-    @location(3) joint_indices: vec4<u32>,
-    @location(4) joint_weights: vec4<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) joint_indices: vec4<u32>,
+    @location(5) joint_weights: vec4<f32>,
 };
 
 struct VertexOut {
@@ -47,19 +76,36 @@ struct VertexOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
 };
 
 @vertex
-fn vs_main(in: VertexIn) -> VertexOut {
+fn vs_main(@builtin(vertex_index) vid: u32, in: VertexIn) -> VertexOut {
     var out: VertexOut;
+    var pos = in.position;
+    var nrm = in.normal;
+
+    if (uniforms.params.y > 0.5) {
+        let start = morph_offsets[vid];
+        let end = morph_offsets[vid + 1u];
+        for (var i = start; i < end; i = i + 1u) {
+            let e = morph_entries[i];
+            let w = morph_weights[e.target_idx];
+            if (w != 0.0) {
+                pos = pos + e.pos * w;
+                nrm = nrm + e.nrm * w;
+            }
+        }
+    }
+
     let skin_mat =
         in.joint_weights.x * joints[in.joint_indices.x] +
         in.joint_weights.y * joints[in.joint_indices.y] +
         in.joint_weights.z * joints[in.joint_indices.z] +
         in.joint_weights.w * joints[in.joint_indices.w];
 
-    let skinned_pos = skin_mat * vec4<f32>(in.position, 1.0);
-    let skinned_nrm = (skin_mat * vec4<f32>(in.normal, 0.0)).xyz;
+    let skinned_pos = skin_mat * vec4<f32>(pos, 1.0);
+    let skinned_nrm = (skin_mat * vec4<f32>(nrm, 0.0)).xyz;
 
     let world = uniforms.model * skinned_pos;
     out.clip_pos = uniforms.view_proj * world;
@@ -67,44 +113,186 @@ fn vs_main(in: VertexIn) -> VertexOut {
     let n_world = (uniforms.model * vec4<f32>(skinned_nrm, 0.0)).xyz;
     out.world_normal = normalize(n_world + vec3<f32>(0.0, 0.0, 0.0001));
     out.uv = in.uv * uniforms.uv_transform.xy + uniforms.uv_transform.zw;
+    out.color = in.color;
     return out;
 }
 
+const PI: f32 = 3.14159265359;
+
+fn perturb_normal(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, map_n: vec3<f32>, scale: f32) -> vec3<f32> {
+    let dp1 = dpdx(p);
+    let dp2 = dpdy(p);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let max_len = max(dot(t, t), dot(b, b));
+    if (max_len < 1e-10) {
+        return n;
+    }
+    let invmax = inverseSqrt(max_len);
+    let tbn = mat3x3<f32>(t * invmax, b * invmax, n);
+    let ts = normalize(vec3<f32>(map_n.xy * scale, max(map_n.z, 0.001)));
+    return normalize(tbn * ts);
+}
+
+fn distribution_ggx(ndoth: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / (PI * denom * denom + 1e-6);
+}
+
+fn geometry_smith(ndotv: f32, ndotl: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) * 0.125;
+    let gv = ndotv / (ndotv * (1.0 - k) + k + 1e-6);
+    let gl = ndotl / (ndotl * (1.0 - k) + k + 1e-6);
+    return gv * gl;
+}
+
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn hemisphere_env(dir: vec3<f32>) -> vec3<f32> {
+    let up = vec3<f32>(0.55, 0.62, 0.74);
+    let mid = vec3<f32>(0.34, 0.35, 0.40);
+    let down = vec3<f32>(0.15, 0.14, 0.16);
+    if (dir.y >= 0.0) {
+        return mix(mid, up, pow(dir.y, 0.7));
+    }
+    return mix(mid, down, pow(-dir.y, 0.7));
+}
+
+fn eval_pbr_light(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    f0: vec3<f32>,
+    skin_wrap: f32,
+) -> vec3<f32> {
+    let h = normalize(v + l);
+    let raw_ndotl = dot(n, l);
+    let ndotl = max(raw_ndotl, 0.0);
+    let ndotv = max(dot(n, v), 0.001);
+    let ndoth = max(dot(n, h), 0.0);
+    let vdoth = max(dot(v, h), 0.0);
+
+    let d = distribution_ggx(ndoth, roughness);
+    let g = geometry_smith(ndotv, max(ndotl, 0.001), roughness);
+    let f = fresnel_schlick(vdoth, f0);
+
+    let spec = (d * g * f) / (4.0 * ndotv * max(ndotl, 0.001) + 0.001);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+
+    var diff_term = (kd * albedo / PI) * ndotl;
+    if (skin_wrap > 0.0) {
+        let wrap = clamp((raw_ndotl + 0.32) / 1.32, 0.0, 1.0);
+        let scatter = max(wrap - ndotl, 0.0) * skin_wrap;
+        diff_term = diff_term + (kd * albedo / PI) * scatter * vec3<f32>(1.0, 0.52, 0.38);
+    }
+    return (diff_term + spec * ndotl) * radiance;
+}
+
+fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_main(@builtin(front_facing) front_facing: bool, in: VertexOut) -> @location(0) vec4<f32> {
     let texel = textureSample(base_tex, base_sampler, in.uv);
-    let albedo = texel * uniforms.base_color;
+    let albedo = texel * uniforms.base_color * in.color;
     let alpha_cutoff = uniforms.params.x;
     if (alpha_cutoff > 0.0 && albedo.a < alpha_cutoff) {
         discard;
     }
 
-    let n = normalize(in.world_normal);
+    var n = normalize(in.world_normal);
+    if (!front_facing) {
+        n = -n;
+    }
     let l = normalize(uniforms.light_dir.xyz);
     let v = normalize(uniforms.camera_pos.xyz - in.world_pos);
 
-    let ndotl = dot(n, l);
-    let toon = smoothstep(-0.12, 0.14, ndotl);
-    let lit_col = albedo.rgb;
-    let shadow_col = albedo.rgb * uniforms.shade_color.rgb;
-    var shaded = mix(shadow_col, lit_col, toon);
+    if (uniforms.pbr_factors.w >= 0.5) {
+        let ndotl = dot(n, l);
+        let toon = smoothstep(-0.12, 0.14, ndotl);
+        let lit_col = albedo.rgb;
+        let shadow_col = albedo.rgb * uniforms.shade_color.rgb;
+        var shaded = mix(shadow_col, lit_col, toon);
 
-    let fill = max(dot(n, normalize(vec3<f32>(-0.55, 0.25, 0.75))), 0.0) * 0.12;
-    let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.2) * 0.16;
-    shaded = shaded + lit_col * fill + vec3<f32>(0.85, 0.90, 1.0) * fresnel;
+        let fill = max(dot(n, normalize(vec3<f32>(-0.55, 0.25, 0.75 * sign(uniforms.light_dir.z)))), 0.0) * 0.12;
+        let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.2) * 0.16;
+        shaded = shaded + lit_col * fill + vec3<f32>(0.85, 0.90, 1.0) * fresnel + uniforms.emissive.rgb;
+        return vec4<f32>(clamp(shaded, vec3<f32>(0.0), vec3<f32>(1.0)), albedo.a);
+    }
 
-    return vec4<f32>(clamp(shaded, vec3<f32>(0.0), vec3<f32>(1.0)), albedo.a);
+    let normal_scale = uniforms.pbr_factors.z;
+    if (normal_scale > 0.0) {
+        let map_n = textureSample(normal_tex, base_sampler, in.uv).xyz * 2.0 - 1.0;
+        n = perturb_normal(n, in.world_pos, in.uv, map_n, normal_scale);
+    }
+
+    let mr_ao = textureSample(mr_ao_tex, base_sampler, in.uv);
+    let ao = mix(1.0, mr_ao.r, uniforms.params.z);
+    let roughness = clamp(mr_ao.g * uniforms.pbr_factors.y, 0.045, 1.0);
+    let metallic = clamp(mr_ao.b * uniforms.pbr_factors.x, 0.0, 1.0);
+
+    let f0 = mix(vec3<f32>(0.04), albedo.rgb, metallic);
+    let skin_wrap = (1.0 - metallic) * smoothstep(0.18, 0.45, roughness) * (1.0 - smoothstep(0.70, 0.95, roughness)) * 0.55;
+
+    let z_sign = select(-1.0, 1.0, uniforms.light_dir.z >= 0.0);
+    let key_l = normalize(vec3<f32>(0.40, 0.52, 0.75 * z_sign));
+    let fill_l = normalize(vec3<f32>(-0.68, 0.24, 0.68 * z_sign));
+    let rim_l = normalize(vec3<f32>(-0.32, 0.62, -0.72 * z_sign));
+
+    var color = vec3<f32>(0.0);
+    color = color + eval_pbr_light(n, v, key_l, vec3<f32>(2.05, 1.92, 1.78), albedo.rgb, metallic, roughness, f0, skin_wrap);
+    color = color + eval_pbr_light(n, v, fill_l, vec3<f32>(0.68, 0.76, 0.92), albedo.rgb, metallic, roughness, f0, skin_wrap * 0.5);
+    color = color + eval_pbr_light(n, v, rim_l, vec3<f32>(0.85, 0.90, 1.04), albedo.rgb, metallic, roughness, f0, 0.0);
+
+    let ndotv = max(dot(n, v), 0.0);
+    let k_s = fresnel_schlick(ndotv, f0) * (1.0 - roughness * 0.65);
+    let k_d = (vec3<f32>(1.0) - k_s) * (1.0 - metallic);
+    let diffuse_ibl = hemisphere_env(n) * albedo.rgb * k_d * 0.80;
+    let r = reflect(-v, n);
+    let spec_ibl = hemisphere_env(r) * k_s * mix(1.35, 0.25, roughness);
+    color = color + (diffuse_ibl + spec_ibl) * ao + uniforms.emissive.rgb;
+
+    return vec4<f32>(aces_filmic(color), albedo.a);
 }
 "#;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Vertex {
-    position: [f32; 3],
-    normal: [f32; 3],
-    uv: [f32; 2],
-    joint_indices: [u32; 4],
-    joint_weights: [f32; 4],
+pub(crate) struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub joint_indices: [u32; 4],
+    pub joint_weights: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuMorphEntry {
+    pos: [f32; 3],
+    target_idx: u32,
+    nrm: [f32; 3],
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -118,6 +306,8 @@ struct Uniforms {
     camera_pos: [f32; 4],
     uv_transform: [f32; 4],
     params: [f32; 4],
+    pbr_factors: [f32; 4],
+    emissive: [f32; 4],
 }
 
 #[derive(Clone)]
@@ -126,9 +316,12 @@ pub struct SharedGpu {
     pub queue: Arc<wgpu::Queue>,
     pub opaque_pipeline: Arc<wgpu::RenderPipeline>,
     pub blend_pipeline: Arc<wgpu::RenderPipeline>,
+    pub strand_pipeline: Arc<StrandPipeline>,
     pub uniform_layout: Arc<wgpu::BindGroupLayout>,
     pub texture_layout: Arc<wgpu::BindGroupLayout>,
     pub skin_layout: Arc<wgpu::BindGroupLayout>,
+    pub morph_layout: Arc<wgpu::BindGroupLayout>,
+    pub empty_morph_bg: Arc<wgpu::BindGroup>,
     pub sampler: Arc<wgpu::Sampler>,
     pub adapter_name: String,
 }
@@ -197,6 +390,26 @@ impl SharedGpu {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
@@ -217,12 +430,49 @@ impl SharedGpu {
             }],
         });
 
+        let morph_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("waytuber-morph-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("waytuber-pipeline-layout"),
             bind_group_layouts: &[
                 Some(&uniform_layout),
                 Some(&texture_layout),
                 Some(&skin_layout),
+                Some(&morph_layout),
             ],
             immediate_size: 0,
         });
@@ -256,11 +506,16 @@ impl SharedGpu {
                             wgpu::VertexAttribute {
                                 offset: 32,
                                 shader_location: 3,
-                                format: wgpu::VertexFormat::Uint32x4,
+                                format: wgpu::VertexFormat::Float32x4,
                             },
                             wgpu::VertexAttribute {
                                 offset: 48,
                                 shader_location: 4,
+                                format: wgpu::VertexFormat::Uint32x4,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 64,
+                                shader_location: 5,
                                 format: wgpu::VertexFormat::Float32x4,
                             },
                         ],
@@ -305,6 +560,7 @@ impl SharedGpu {
 
         let opaque_pipeline = build_pipeline("waytuber-vrm-opaque", false);
         let blend_pipeline = build_pipeline("waytuber-vrm-blend", true);
+        let strand_pipeline = StrandPipeline::new(&device, &skin_layout);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("waytuber-linear-sampler"),
@@ -315,20 +571,63 @@ impl SharedGpu {
             ..Default::default()
         });
 
+        let dummy_offsets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("waytuber-empty-morph-offsets"),
+            contents: bytemuck::cast_slice(&[0u32, 0u32]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let dummy_entries = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("waytuber-empty-morph-entries"),
+            contents: bytemuck::bytes_of(&GpuMorphEntry::zeroed()),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let dummy_weights = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("waytuber-empty-morph-weights"),
+            contents: bytemuck::cast_slice(&[0.0f32]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let empty_morph_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("waytuber-empty-morph-bg"),
+            layout: &morph_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: dummy_offsets.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: dummy_entries.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dummy_weights.as_entire_binding(),
+                },
+            ],
+        });
+
         Ok(Self {
             device: Arc::new(device),
             queue: Arc::new(queue),
             opaque_pipeline: Arc::new(opaque_pipeline),
             blend_pipeline: Arc::new(blend_pipeline),
+            strand_pipeline: Arc::new(strand_pipeline),
             uniform_layout: Arc::new(uniform_layout),
             texture_layout: Arc::new(texture_layout),
             skin_layout: Arc::new(skin_layout),
+            morph_layout: Arc::new(morph_layout),
+            empty_morph_bg: Arc::new(empty_morph_bg),
             sampler: Arc::new(sampler),
             adapter_name,
         })
     }
 
-    fn create_texture_bind_group(&self, rgba: &[u8], width: u32, height: u32) -> wgpu::BindGroup {
+    fn upload_texture_view(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::TextureView {
         let size = wgpu::Extent3d {
             width,
             height,
@@ -340,7 +639,7 @@ impl SharedGpu {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -360,21 +659,86 @@ impl SharedGpu {
             },
             size,
         );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        texture.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    fn create_material_bind_group(
+        &self,
+        base_view: &wgpu::TextureView,
+        normal_view: &wgpu::TextureView,
+        mr_ao_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("waytuber-material-bg"),
             layout: &self.texture_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                    resource: wgpu::BindingResource::TextureView(base_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
+                    resource: wgpu::BindingResource::TextureView(normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(mr_ao_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
         })
+    }
+
+    fn create_morph_buffers(
+        &self,
+        offsets: &[u32],
+        entries: &[GpuMorphEntry],
+        target_count: usize,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let offsets_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("waytuber-morph-offsets"),
+                contents: bytemuck::cast_slice(offsets),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let entries_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("waytuber-morph-entries"),
+                contents: bytemuck::cast_slice(entries),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let init_weights = vec![0.0f32; target_count.max(1)];
+        let weights_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("waytuber-morph-weights"),
+                contents: bytemuck::cast_slice(&init_weights),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("waytuber-morph-bg"),
+            layout: &self.morph_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: offsets_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: entries_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: weights_buf.as_entire_binding(),
+                },
+            ],
+        });
+        (weights_buf, bg)
     }
 
     fn create_skin_buffer(&self, count: usize) -> (wgpu::Buffer, wgpu::BindGroup) {
@@ -398,6 +762,11 @@ impl SharedGpu {
     }
 }
 
+struct PendingReadback {
+    submission: Option<wgpu::SubmissionIndex>,
+    rx: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
+}
+
 struct OffscreenTarget {
     width: u32,
     height: u32,
@@ -406,7 +775,10 @@ struct OffscreenTarget {
     resolve_view: wgpu::TextureView,
     resolve_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
-    readback: wgpu::Buffer,
+    readback: [wgpu::Buffer; 2],
+    pending: [Option<PendingReadback>; 2],
+    write_slot: usize,
+    primed: bool,
 }
 
 impl OffscreenTarget {
@@ -458,13 +830,16 @@ impl OffscreenTarget {
         let unpadded = width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = unpadded.div_ceil(align) * align;
+        let buf_size = (padded_bytes_per_row * height) as u64;
 
-        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("waytuber-readback"),
-            size: (padded_bytes_per_row * height) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let make_readback = |label| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: buf_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        };
 
         Self {
             width,
@@ -474,7 +849,13 @@ impl OffscreenTarget {
             resolve_view,
             resolve_texture,
             depth_view,
-            readback,
+            readback: [
+                make_readback("waytuber-readback-0"),
+                make_readback("waytuber-readback-1"),
+            ],
+            pending: [None, None],
+            write_slot: 0,
+            primed: false,
         }
     }
 }
@@ -494,24 +875,24 @@ struct TexTransformBinding {
     scale: [f32; 2],
 }
 
-struct NodeRest {
-    parent: Option<usize>,
-    children: Vec<usize>,
-    translation: Vec3,
-    rotation: Quat,
-    scale: Vec3,
+pub(crate) struct NodeRest {
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
 }
 
 #[derive(Clone)]
-enum SpringColliderShape {
+pub(crate) enum SpringColliderShape {
     Sphere { offset: Vec3, radius: f32 },
     Capsule { offset: Vec3, tail: Vec3, radius: f32 },
 }
 
 #[derive(Clone)]
-struct SpringCollider {
-    node: usize,
-    shape: SpringColliderShape,
+pub(crate) struct SpringCollider {
+    pub node: usize,
+    pub shape: SpringColliderShape,
 }
 
 struct SpringJointState {
@@ -539,6 +920,14 @@ struct GpuSkin {
     buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     scratch: Vec<[[f32; 4]; 4]>,
+    mats: Vec<Mat4>,
+}
+
+struct GpuMorph {
+    target_count: usize,
+    last_weights: Vec<f32>,
+    weights_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
 }
 
 struct GpuPrimitive {
@@ -546,14 +935,7 @@ struct GpuPrimitive {
     mesh_index: usize,
     material_index: Option<usize>,
     skin_index: Option<usize>,
-    base_positions: Vec<[f32; 3]>,
-    base_normals: Vec<[f32; 3]>,
-    uvs: Vec<[f32; 2]>,
-    joint_indices: Vec<[u32; 4]>,
-    joint_weights: Vec<[f32; 4]>,
-    morph_deltas: Vec<Vec<[f32; 3]>>,
-    last_morph_weights: Vec<f32>,
-    scratch_vertices: Vec<Vertex>,
+    morph: Option<GpuMorph>,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
@@ -562,8 +944,13 @@ struct GpuPrimitive {
     texture_bg_idx: usize,
     base_color: [f32; 4],
     shade_color: [f32; 4],
+    emissive: [f32; 4],
+    pbr_factors: [f32; 4],
+    ao_strength: f32,
     alpha_cutoff: f32,
     is_blend: bool,
+    hidden: bool,
+    cloth_driven: bool,
 }
 
 pub struct VrmAvatar {
@@ -578,6 +965,10 @@ pub struct VrmAvatar {
     bone_rot_state: HashMap<usize, Quat>,
     spring_colliders: Vec<SpringCollider>,
     spring_chains: Vec<SpringChain>,
+    jiggle_bones: Vec<JiggleBone>,
+    cloth_sims: Vec<ClothSim>,
+    strand_groups: Vec<GpuStrandGroup>,
+    strand_density: f32,
     skins: Vec<GpuSkin>,
     identity_skin_bg: wgpu::BindGroup,
     primitives: Vec<GpuPrimitive>,
@@ -589,6 +980,7 @@ pub struct VrmAvatar {
     camera_distance: f32,
     facing_z_sign: f32,
     is_vrm1: bool,
+    last_timings: RenderTimings,
 }
 
 impl VrmAvatar {
@@ -596,41 +988,20 @@ impl VrmAvatar {
         let (document, buffers, images) = gltf::import(path)
             .with_context(|| format!("importing glTF/VRM model {}", path.display()))?;
 
-        let mut textures = Vec::new();
-        let default_tex_idx = 0;
-        textures.push(gpu.create_texture_bind_group(&[255, 255, 255, 255], 1, 1));
+        let default_base_view =
+            gpu.upload_texture_view(&[255, 255, 255, 255], 1, 1, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let default_normal_view =
+            gpu.upload_texture_view(&[128, 128, 255, 255], 1, 1, wgpu::TextureFormat::Rgba8Unorm);
+        let default_mr_ao_view =
+            gpu.upload_texture_view(&[255, 255, 255, 255], 1, 1, wgpu::TextureFormat::Rgba8Unorm);
 
-        let mut image_to_bg: HashMap<usize, usize> = HashMap::new();
-        for (idx, img) in images.iter().enumerate() {
-            let rgba = match img.format {
-                gltf::image::Format::R8G8B8A8 => img.pixels.clone(),
-                gltf::image::Format::R8G8B8 => {
-                    let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
-                    for c in img.pixels.chunks_exact(3) {
-                        out.extend_from_slice(&[c[0], c[1], c[2], 255]);
-                    }
-                    out
-                }
-                gltf::image::Format::R8G8 => {
-                    let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
-                    for c in img.pixels.chunks_exact(2) {
-                        out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
-                    }
-                    out
-                }
-                gltf::image::Format::R8 => {
-                    let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
-                    for &c in &img.pixels {
-                        out.extend_from_slice(&[c, c, c, 255]);
-                    }
-                    out
-                }
-                _ => vec![255; (img.width * img.height * 4) as usize],
-            };
-            let bg_idx = textures.len();
-            textures.push(gpu.create_texture_bind_group(&rgba, img.width, img.height));
-            image_to_bg.insert(idx, bg_idx);
-        }
+        let mut srgb_views: HashMap<usize, wgpu::TextureView> = HashMap::new();
+        let mut linear_views: HashMap<usize, wgpu::TextureView> = HashMap::new();
+        let mut packed_mr_ao_views: HashMap<(Option<usize>, Option<usize>), wgpu::TextureView> =
+            HashMap::new();
+        let mut material_bg_cache: HashMap<(Option<usize>, Option<usize>, Option<usize>, Option<usize>), usize> =
+            HashMap::new();
+        let mut textures: Vec<wgpu::BindGroup> = Vec::new();
 
         let raw_json: serde_json::Value = read_raw_gltf_json(path)?;
         let (
@@ -640,6 +1011,7 @@ impl VrmAvatar {
             vrm_name,
             is_vrm1,
             material_shades,
+            mtoon_materials,
         ) = parse_vrm_metadata(&raw_json, &document);
 
         let node_count = document.nodes().len();
@@ -685,8 +1057,40 @@ impl VrmAvatar {
             };
         }
 
-        let (spring_colliders, spring_chains) =
-            parse_spring_bones(&raw_json, &nodes, &world_mats);
+        let extensions_enabled = std::env::var("WAYTUBER_EXTENSIONS")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .unwrap_or(true);
+        let strand_density = std::env::var("WAYTUBER_STRAND_DENSITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(1.0)
+            .clamp(0.1, 1.0);
+
+        let (spring_colliders, spring_collider_groups) =
+            parse_spring_colliders(&raw_json, &world_mats);
+        let (mut cloth_sims, replaced_springs) = if extensions_enabled {
+            parse_waytuber_cloth(&raw_json, &buffers, &spring_collider_groups)
+        } else {
+            (Vec::new(), HashSet::new())
+        };
+        let spring_chains = parse_spring_chains(
+            &raw_json,
+            &nodes,
+            &world_mats,
+            &spring_collider_groups,
+            &replaced_springs,
+        );
+        let jiggle_bones = if extensions_enabled {
+            parse_waytuber_jiggle(&raw_json, &nodes, &world_mats)
+        } else {
+            Vec::new()
+        };
+        let (strand_groups, replaced_strand_nodes) = if extensions_enabled {
+            parse_waytuber_strands(&raw_json, &buffers, &gpu.device, &gpu.strand_pipeline)
+        } else {
+            (Vec::new(), HashSet::new())
+        };
+        let cloth_node_set: HashSet<usize> = cloth_sims.iter().map(|c| c.node_index).collect();
 
         let (_, identity_skin_bg) = gpu.create_skin_buffer(1);
         let mut skins = Vec::new();
@@ -699,16 +1103,19 @@ impl VrmAvatar {
                 .unwrap_or_else(|| vec![Mat4::IDENTITY; joints.len()]);
             let (buffer, bind_group) = gpu.create_skin_buffer(joints.len());
             let scratch = vec![Mat4::IDENTITY.to_cols_array_2d(); joints.len().max(1)];
+            let mats = vec![Mat4::IDENTITY; joints.len().max(1)];
             skins.push(GpuSkin {
                 joints,
                 inverse_bind_matrices: ibms,
                 buffer,
                 bind_group,
                 scratch,
+                mats,
             });
         }
 
         let mut primitives = Vec::new();
+        let mut cloth_initial_vertices: HashMap<usize, Vec<Vertex>> = HashMap::new();
         let mut min_bound = Vec3::splat(f32::MAX);
         let mut max_bound = Vec3::splat(f32::MIN);
 
@@ -753,6 +1160,11 @@ impl VrmAvatar {
                     .map(|c| c.into_f32().collect())
                     .unwrap_or_else(|| vec![[0.0, 0.0]; base_positions.len()]);
 
+                let colors: Vec<[f32; 4]> = reader
+                    .read_colors(0)
+                    .map(|c| c.into_rgba_f32().collect())
+                    .unwrap_or_else(|| vec![[1.0, 1.0, 1.0, 1.0]; base_positions.len()]);
+
                 let joint_indices: Vec<[u32; 4]> = reader
                     .read_joints(0)
                     .map(|j| {
@@ -783,14 +1195,66 @@ impl VrmAvatar {
                     .map(|it| it.into_u32().collect())
                     .unwrap_or_else(|| (0..base_positions.len() as u32).collect());
 
-                let mut morph_deltas = Vec::new();
-                for (pos_delta, _, _) in reader.read_morph_targets() {
-                    if let Some(iter) = pos_delta {
-                        morph_deltas.push(iter.collect());
-                    } else {
-                        morph_deltas.push(vec![[0.0, 0.0, 0.0]; base_positions.len()]);
+                let mut per_vert_morphs: Vec<Vec<GpuMorphEntry>> =
+                    vec![Vec::new(); base_positions.len()];
+                let mut morph_target_count = 0usize;
+                for (t_idx, (pos_delta, nrm_delta, _)) in reader.read_morph_targets().enumerate() {
+                    morph_target_count = t_idx + 1;
+                    let nrm_vec: Option<Vec<[f32; 3]>> = nrm_delta.map(|it| it.collect());
+                    if let Some(pos_iter) = pos_delta {
+                        for (v_idx, dp) in pos_iter.enumerate() {
+                            let dn = nrm_vec
+                                .as_ref()
+                                .and_then(|nv| nv.get(v_idx).copied())
+                                .unwrap_or([0.0, 0.0, 0.0]);
+                            let p2 = dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2];
+                            let n2 = dn[0] * dn[0] + dn[1] * dn[1] + dn[2] * dn[2];
+                            if p2 > 1e-12 || n2 > 1e-12 {
+                                per_vert_morphs[v_idx].push(GpuMorphEntry {
+                                    pos: dp,
+                                    target_idx: t_idx as u32,
+                                    nrm: dn,
+                                    _pad: 0,
+                                });
+                            }
+                        }
+                    } else if let Some(nv) = nrm_vec {
+                        for (v_idx, dn) in nv.into_iter().enumerate() {
+                            let n2 = dn[0] * dn[0] + dn[1] * dn[1] + dn[2] * dn[2];
+                            if n2 > 1e-12 {
+                                per_vert_morphs[v_idx].push(GpuMorphEntry {
+                                    pos: [0.0, 0.0, 0.0],
+                                    target_idx: t_idx as u32,
+                                    nrm: dn,
+                                    _pad: 0,
+                                });
+                            }
+                        }
                     }
                 }
+                let morph = if morph_target_count > 0 {
+                    let mut offsets = Vec::with_capacity(base_positions.len() + 1);
+                    let mut entries = Vec::new();
+                    offsets.push(0u32);
+                    for list in per_vert_morphs {
+                        entries.extend(list);
+                        offsets.push(entries.len() as u32);
+                    }
+                    if entries.is_empty() {
+                        None
+                    } else {
+                        let (weights_buffer, bind_group) =
+                            gpu.create_morph_buffers(&offsets, &entries, morph_target_count);
+                        Some(GpuMorph {
+                            target_count: morph_target_count,
+                            last_weights: vec![0.0; morph_target_count],
+                            weights_buffer,
+                            bind_group,
+                        })
+                    }
+                } else {
+                    None
+                };
 
                 for p in &base_positions {
                     let wp = world.transform_point3(Vec3::from_array(*p));
@@ -803,6 +1267,7 @@ impl VrmAvatar {
                         position: base_positions[i],
                         normal: base_normals[i],
                         uv: uvs[i],
+                        color: colors[i],
                         joint_indices: joint_indices[i],
                         joint_weights: joint_weights[i],
                     })
@@ -830,16 +1295,103 @@ impl VrmAvatar {
                 let shade_color = material_index
                     .and_then(|mi| material_shades.get(&mi).copied())
                     .unwrap_or([0.78, 0.74, 0.80, 1.0]);
+                let is_mtoon = material_index
+                    .map(|mi| mtoon_materials.contains(&mi))
+                    .unwrap_or(false);
+                let em = mat.emissive_factor();
+                let emissive = [em[0], em[1], em[2], 0.0];
                 let (alpha_cutoff, is_blend) = match mat.alpha_mode() {
                     gltf::material::AlphaMode::Opaque => (0.0, false),
                     gltf::material::AlphaMode::Mask => (mat.alpha_cutoff().unwrap_or(0.5), false),
                     gltf::material::AlphaMode::Blend => (0.0, true),
                 };
 
-                let texture_bg_idx = pbr
-                    .base_color_texture()
-                    .and_then(|info| image_to_bg.get(&info.texture().source().index()).copied())
-                    .unwrap_or(default_tex_idx);
+                let base_img_idx = pbr.base_color_texture().map(|info| info.texture().source().index());
+                let normal_tex_info = mat.normal_texture();
+                let normal_img_idx = normal_tex_info.as_ref().map(|info| info.texture().source().index());
+                let normal_scale = normal_tex_info.as_ref().map(|info| info.scale()).unwrap_or(0.0);
+                let mr_img_idx = pbr
+                    .metallic_roughness_texture()
+                    .map(|info| info.texture().source().index());
+                let ao_tex_info = mat.occlusion_texture();
+                let ao_img_idx = ao_tex_info.as_ref().map(|info| info.texture().source().index());
+                let ao_strength = ao_tex_info.as_ref().map(|info| info.strength()).unwrap_or(1.0);
+
+                let tex_key = (base_img_idx, normal_img_idx, mr_img_idx, ao_img_idx);
+                let texture_bg_idx = if let Some(&cached) = material_bg_cache.get(&tex_key) {
+                    cached
+                } else {
+                    if let Some(bi) = base_img_idx {
+                        srgb_views.entry(bi).or_insert_with(|| {
+                            let rgba = gltf_image_to_rgba(&images[bi]);
+                            gpu.upload_texture_view(
+                                &rgba,
+                                images[bi].width,
+                                images[bi].height,
+                                wgpu::TextureFormat::Rgba8UnormSrgb,
+                            )
+                        });
+                    }
+                    if let Some(ni) = normal_img_idx {
+                        linear_views.entry(ni).or_insert_with(|| {
+                            let rgba = gltf_image_to_rgba(&images[ni]);
+                            gpu.upload_texture_view(
+                                &rgba,
+                                images[ni].width,
+                                images[ni].height,
+                                wgpu::TextureFormat::Rgba8Unorm,
+                            )
+                        });
+                    }
+                    match (mr_img_idx, ao_img_idx) {
+                        (None, None) => {}
+                        (Some(m), Some(a)) if m == a => {
+                            linear_views.entry(m).or_insert_with(|| {
+                                let rgba = gltf_image_to_rgba(&images[m]);
+                                gpu.upload_texture_view(
+                                    &rgba,
+                                    images[m].width,
+                                    images[m].height,
+                                    wgpu::TextureFormat::Rgba8Unorm,
+                                )
+                            });
+                        }
+                        (m, a) => {
+                            packed_mr_ao_views.entry((m, a)).or_insert_with(|| {
+                                let (rgba, w, h) = pack_mr_ao_textures(&images, m, a);
+                                gpu.upload_texture_view(&rgba, w, h, wgpu::TextureFormat::Rgba8Unorm)
+                            });
+                        }
+                    }
+                    let base_view_ref = base_img_idx
+                        .and_then(|bi| srgb_views.get(&bi))
+                        .unwrap_or(&default_base_view);
+                    let normal_view_ref = normal_img_idx
+                        .and_then(|ni| linear_views.get(&ni))
+                        .unwrap_or(&default_normal_view);
+                    let mr_ao_view_ref = match (mr_img_idx, ao_img_idx) {
+                        (None, None) => &default_mr_ao_view,
+                        (Some(m), Some(a)) if m == a => {
+                            linear_views.get(&m).unwrap_or(&default_mr_ao_view)
+                        }
+                        (m, a) => packed_mr_ao_views.get(&(m, a)).unwrap_or(&default_mr_ao_view),
+                    };
+                    let idx = textures.len();
+                    textures.push(gpu.create_material_bind_group(
+                        base_view_ref,
+                        normal_view_ref,
+                        mr_ao_view_ref,
+                    ));
+                    material_bg_cache.insert(tex_key, idx);
+                    idx
+                };
+
+                let pbr_factors = [
+                    pbr.metallic_factor(),
+                    pbr.roughness_factor(),
+                    normal_scale,
+                    if is_mtoon { 1.0 } else { 0.0 },
+                ];
 
                 let init_uniform = Uniforms {
                     view_proj: Mat4::IDENTITY.to_cols_array_2d(),
@@ -849,7 +1401,9 @@ impl VrmAvatar {
                     light_dir: [0.35, 0.55, 0.75, 0.0],
                     camera_pos: [0.0, 1.35, 0.9, 1.0],
                     uv_transform: [1.0, 1.0, 0.0, 0.0],
-                    params: [alpha_cutoff, 0.0, 0.0, 0.0],
+                    params: [alpha_cutoff, if morph.is_some() { 1.0 } else { 0.0 }, ao_strength, 0.0],
+                    pbr_factors,
+                    emissive,
                 };
                 let uniform_buffer =
                     gpu.device
@@ -867,20 +1421,19 @@ impl VrmAvatar {
                     }],
                 });
 
-                let morph_count = morph_deltas.len();
+                let cloth_driven = cloth_node_set.contains(&node.index())
+                    && !cloth_initial_vertices.contains_key(&node.index());
+                if cloth_driven {
+                    cloth_initial_vertices.insert(node.index(), vertices);
+                }
+
+                let hidden = replaced_strand_nodes.contains(&node.index());
                 primitives.push(GpuPrimitive {
                     node_index: node.index(),
                     mesh_index: mesh.index(),
                     material_index,
-                    skin_index,
-                    base_positions,
-                    base_normals,
-                    uvs,
-                    joint_indices,
-                    joint_weights,
-                    morph_deltas,
-                    last_morph_weights: vec![0.0; morph_count],
-                    scratch_vertices: vertices,
+                    skin_index: if cloth_driven { None } else { skin_index },
+                    morph,
                     vertex_buffer,
                     index_buffer,
                     index_count: indices.len() as u32,
@@ -889,8 +1442,13 @@ impl VrmAvatar {
                     texture_bg_idx,
                     base_color,
                     shade_color,
+                    emissive,
+                    pbr_factors,
+                    ao_strength,
                     alpha_cutoff,
                     is_blend,
+                    hidden,
+                    cloth_driven,
                 });
             }
         }
@@ -900,6 +1458,18 @@ impl VrmAvatar {
         }
 
         primitives.sort_by_key(|p| p.is_blend);
+
+        for cloth in &mut cloth_sims {
+            if let Some(verts) = cloth_initial_vertices.remove(&cloth.node_index) {
+                if let Some((prim_idx, _)) = primitives
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| p.node_index == cloth.node_index && p.cloth_driven)
+                {
+                    cloth.bind_mesh(prim_idx, verts);
+                }
+            }
+        }
 
         let size = (max_bound - min_bound).max(Vec3::splat(0.1));
         let center = (min_bound + max_bound) * 0.5;
@@ -968,6 +1538,10 @@ impl VrmAvatar {
             bone_rot_state: HashMap::new(),
             spring_colliders,
             spring_chains,
+            jiggle_bones,
+            cloth_sims,
+            strand_groups,
+            strand_density,
             skins,
             identity_skin_bg,
             primitives,
@@ -979,10 +1553,11 @@ impl VrmAvatar {
             camera_distance,
             facing_z_sign,
             is_vrm1,
+            last_timings: RenderTimings::default(),
         })
     }
 
-    fn update_skeleton(&mut self, dt: f32, tracking: &TrackingFrame, pose: &PoseOverride) {
+    fn update_skeleton(&mut self, dt: f32, time_sec: f32, tracking: &TrackingFrame, pose: &PoseOverride) {
         let sign = self.facing_z_sign;
         let yaw = (tracking.head_yaw + pose.yaw_deg.to_radians()) * sign;
         let pitch = -(tracking.head_pitch + pose.pitch_deg.to_radians());
@@ -1184,6 +1759,13 @@ impl VrmAvatar {
         }
 
         self.step_spring_bones(dt);
+        step_jiggle_bones(
+            dt,
+            &mut self.jiggle_bones,
+            &self.nodes,
+            &mut self.local_mats,
+            &mut self.world_mats,
+        );
 
         for skin in &mut self.skins {
             for (i, (&joint_node, &ibm)) in skin
@@ -1193,11 +1775,55 @@ impl VrmAvatar {
                 .enumerate()
             {
                 let mat = self.world_mats[joint_node] * ibm;
+                skin.mats[i] = mat;
                 skin.scratch[i] = mat.to_cols_array_2d();
             }
             self.gpu
                 .queue
                 .write_buffer(&skin.buffer, 0, bytemuck::cast_slice(&skin.scratch));
+        }
+
+        if self.cloth_sims.len() > 1 {
+            let skins = &self.skins;
+            let colliders = &self.spring_colliders;
+            let world_mats = &self.world_mats;
+            std::thread::scope(|s| {
+                for cloth in &mut self.cloth_sims {
+                    s.spawn(move || {
+                        if let Some(skin) = skins.get(cloth.skin_index) {
+                            cloth.step(dt, time_sec, &skin.mats, colliders, world_mats);
+                        }
+                    });
+                }
+            });
+            for cloth in &self.cloth_sims {
+                if let Some(prim_idx) = cloth.primitive_index {
+                    self.gpu.queue.write_buffer(
+                        &self.primitives[prim_idx].vertex_buffer,
+                        0,
+                        bytemuck::cast_slice(&cloth.mesh_vertices),
+                    );
+                }
+            }
+        } else {
+            for cloth in &mut self.cloth_sims {
+                if let Some(skin) = self.skins.get(cloth.skin_index) {
+                    cloth.step(
+                        dt,
+                        time_sec,
+                        &skin.mats,
+                        &self.spring_colliders,
+                        &self.world_mats,
+                    );
+                    if let Some(prim_idx) = cloth.primitive_index {
+                        self.gpu.queue.write_buffer(
+                            &self.primitives[prim_idx].vertex_buffer,
+                            0,
+                            bytemuck::cast_slice(&cloth.mesh_vertices),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1394,7 +2020,7 @@ impl VrmAvatar {
                     let entry = weights
                         .entry((b.node_index, b.mesh_index, b.target_index))
                         .or_insert(0.0);
-                    *entry = (*entry + clamped * b.weight_scale).clamp(0.0, 1.0);
+                    *entry = entry.max((clamped * b.weight_scale).clamp(0.0, 1.0));
                 }
             }
             if clamped >= 0.45 {
@@ -1409,26 +2035,48 @@ impl VrmAvatar {
             }
         };
 
-        let happy_w = tracking.expressions.get("happy").copied().unwrap_or(0.0);
-        let relaxed_w = tracking.expressions.get("relaxed").copied().unwrap_or(0.0);
-        let blink_suppress = (1.0 - relaxed_w).clamp(0.0, 1.0) * (1.0 - happy_w * 0.7).clamp(0.0, 1.0);
+        let model_has_arkit = self.expression_bindings.contains_key("jawopen")
+            || self.expression_bindings.contains_key("mouthsmileleft")
+            || self.expression_bindings.contains_key("browdownleft");
+        let use_arkit = model_has_arkit && !tracking.arkit.is_empty();
 
-        let bl = (tracking.blink_left * blink_suppress).clamp(0.0, 1.0);
-        let br = (tracking.blink_right * blink_suppress).clamp(0.0, 1.0);
-        if self.expression_bindings.contains_key("blinkleft")
-            && self.expression_bindings.contains_key("blinkright")
-        {
-            apply("blinkleft", bl);
-            apply("blinkright", br);
+        if use_arkit {
+            for (shape, &w) in &tracking.arkit {
+                apply(&normalize_expression_name(shape), w);
+            }
+            if !tracking.arkit.contains_key("eyeBlinkLeft") && !tracking.arkit.contains_key("eyeBlinkRight") {
+                if self.expression_bindings.contains_key("blinkleft")
+                    && self.expression_bindings.contains_key("blinkright")
+                {
+                    apply("blinkleft", tracking.blink_left);
+                    apply("blinkright", tracking.blink_right);
+                } else {
+                    apply("blink", tracking.blink_left.max(tracking.blink_right));
+                }
+            }
         } else {
-            apply("blink", bl.max(br));
-        }
+            let happy_w = tracking.expressions.get("happy").copied().unwrap_or(0.0);
+            let relaxed_w = tracking.expressions.get("relaxed").copied().unwrap_or(0.0);
+            let blink_suppress =
+                (1.0 - relaxed_w).clamp(0.0, 1.0) * (1.0 - happy_w * 0.7).clamp(0.0, 1.0);
 
-        apply("aa", tracking.mouth_aa.max(tracking.mouth_open * 0.85));
-        apply("ih", tracking.mouth_ih);
-        apply("ou", tracking.mouth_ou);
-        apply("ee", tracking.mouth_ee);
-        apply("oh", tracking.mouth_oh);
+            let bl = (tracking.blink_left * blink_suppress).clamp(0.0, 1.0);
+            let br = (tracking.blink_right * blink_suppress).clamp(0.0, 1.0);
+            if self.expression_bindings.contains_key("blinkleft")
+                && self.expression_bindings.contains_key("blinkright")
+            {
+                apply("blinkleft", bl);
+                apply("blinkright", br);
+            } else {
+                apply("blink", bl.max(br));
+            }
+
+            apply("aa", tracking.mouth_aa.max(tracking.mouth_open * 0.85));
+            apply("ih", tracking.mouth_ih);
+            apply("ou", tracking.mouth_ou);
+            apply("ee", tracking.mouth_ee);
+            apply("oh", tracking.mouth_oh);
+        }
 
         let gx = (tracking.eye_gaze_x + pose.look_x).clamp(-1.0, 1.0);
         let gy = (tracking.eye_gaze_y + pose.look_y).clamp(-1.0, 1.0);
@@ -1460,6 +2108,10 @@ impl AvatarBackend for VrmAvatar {
         self.gpu.adapter_name.clone()
     }
 
+    fn last_timings(&self) -> RenderTimings {
+        self.last_timings
+    }
+
     fn render(
         &mut self,
         ctx: &RenderContext,
@@ -1467,6 +2119,7 @@ impl AvatarBackend for VrmAvatar {
         pose: &PoseOverride,
         out: &mut FrameBuffer,
     ) -> Result<()> {
+        let t_start = std::time::Instant::now();
         let needs_resize = self
             .target
             .as_ref()
@@ -1475,8 +2128,9 @@ impl AvatarBackend for VrmAvatar {
             self.target = Some(OffscreenTarget::new(&self.gpu, ctx.width, ctx.height));
         }
 
-        self.update_skeleton(ctx.dt, tracking, pose);
+        self.update_skeleton(ctx.dt, ctx.time_sec, tracking, pose);
         let (morph_weights, tex_transforms) = self.evaluate_expressions(tracking, pose);
+        let t_after_phys = std::time::Instant::now();
 
         let aspect = ctx.width as f32 / ctx.height.max(1) as f32;
         let zoom = pose.zoom.clamp(0.35, 3.5);
@@ -1493,51 +2147,31 @@ impl AvatarBackend for VrmAvatar {
         let view_proj = proj * view;
 
         for prim in &mut self.primitives {
-            if !prim.morph_deltas.is_empty() {
+            if prim.hidden {
+                continue;
+            }
+            if let Some(morph) = &mut prim.morph {
                 let mut changed = false;
-                for t_idx in 0..prim.morph_deltas.len() {
+                for t_idx in 0..morph.target_count {
                     let w = morph_weights
                         .get(&(prim.node_index, prim.mesh_index, t_idx))
                         .copied()
                         .unwrap_or(0.0);
-                    if (prim.last_morph_weights[t_idx] - w).abs() > 0.0015 {
-                        prim.last_morph_weights[t_idx] = w;
+                    if (morph.last_weights[t_idx] - w).abs() > 0.001 {
+                        morph.last_weights[t_idx] = w;
                         changed = true;
                     }
                 }
                 if changed {
-                    let active_targets: Vec<(usize, f32)> = prim
-                        .last_morph_weights
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, &w)| (w > 0.0015).then_some((i, w)))
-                        .collect();
-
-                    for i in 0..prim.base_positions.len() {
-                        let mut p = prim.base_positions[i];
-                        for &(t_idx, w) in &active_targets {
-                            let d = prim.morph_deltas[t_idx][i];
-                            p[0] += d[0] * w;
-                            p[1] += d[1] * w;
-                            p[2] += d[2] * w;
-                        }
-                        prim.scratch_vertices[i] = Vertex {
-                            position: p,
-                            normal: prim.base_normals[i],
-                            uv: prim.uvs[i],
-                            joint_indices: prim.joint_indices[i],
-                            joint_weights: prim.joint_weights[i],
-                        };
-                    }
                     self.gpu.queue.write_buffer(
-                        &prim.vertex_buffer,
+                        &morph.weights_buffer,
                         0,
-                        bytemuck::cast_slice(&prim.scratch_vertices),
+                        bytemuck::cast_slice(&morph.last_weights),
                     );
                 }
             }
 
-            let model_mat = if prim.skin_index.is_some() {
+            let model_mat = if prim.skin_index.is_some() || prim.cloth_driven {
                 Mat4::IDENTITY
             } else {
                 self.world_mats[prim.node_index]
@@ -1556,14 +2190,37 @@ impl AvatarBackend for VrmAvatar {
                 light_dir: [0.35, 0.55, 0.78 * self.facing_z_sign, 0.0],
                 camera_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
                 uv_transform,
-                params: [prim.alpha_cutoff, 0.0, 0.0, 0.0],
+                params: [
+                    prim.alpha_cutoff,
+                    if prim.morph.is_some() { 1.0 } else { 0.0 },
+                    prim.ao_strength,
+                    0.0,
+                ],
+                pbr_factors: prim.pbr_factors,
+                emissive: prim.emissive,
             };
             self.gpu
                 .queue
                 .write_buffer(&prim.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         }
 
-        let target = self.target.as_ref().expect("offscreen target initialized");
+        let proj_y_pixels = proj.y_axis.y * ctx.height.max(1) as f32;
+        let width_scale = self.strand_density.powf(-0.6);
+        for group in &self.strand_groups {
+            group.update_uniforms(
+                &self.gpu.queue,
+                view_proj,
+                cam_pos,
+                proj_y_pixels,
+                ctx.time_sec,
+                width_scale,
+                self.facing_z_sign,
+            );
+        }
+
+        let target = self.target.as_mut().expect("offscreen target initialized");
+        let cur_slot = target.write_slot;
+        let prev_slot = 1 - cur_slot;
         let bg = ctx.background.to_f64_array();
         let srgb_to_linear = |c: f64| {
             if c <= 0.04045 {
@@ -1610,7 +2267,31 @@ impl AvatarBackend for VrmAvatar {
             });
 
             let mut current_blend = None;
+            let mut strands_drawn = false;
             for prim in &self.primitives {
+                if prim.hidden {
+                    continue;
+                }
+                if prim.is_blend && !strands_drawn && !self.strand_groups.is_empty() {
+                    pass.set_pipeline(&self.gpu.strand_pipeline.pipeline);
+                    for group in &self.strand_groups {
+                        let skin_bg = self
+                            .skins
+                            .get(group.skin_index)
+                            .map(|s| &s.bind_group)
+                            .unwrap_or(&self.identity_skin_bg);
+                        pass.set_bind_group(0, &group.uniform_bg, &[]);
+                        pass.set_bind_group(1, &group.data_bg, &[]);
+                        pass.set_bind_group(2, skin_bg, &[]);
+                        pass.set_index_buffer(group.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                        let active_strands =
+                        ((group.strand_count as f32 * self.strand_density).round() as u32)
+                            .clamp(1, group.strand_count);
+                    pass.draw_indexed(0..group.index_count, 0, 0..active_strands);
+                    }
+                    strands_drawn = true;
+                    current_blend = None;
+                }
                 if current_blend != Some(prim.is_blend) {
                     pass.set_pipeline(if prim.is_blend {
                         &self.gpu.blend_pipeline
@@ -1624,12 +2305,36 @@ impl AvatarBackend for VrmAvatar {
                     .and_then(|si| self.skins.get(si))
                     .map(|s| &s.bind_group)
                     .unwrap_or(&self.identity_skin_bg);
+                let morph_bg = prim
+                    .morph
+                    .as_ref()
+                    .map(|m| &m.bind_group)
+                    .unwrap_or(&self.gpu.empty_morph_bg);
                 pass.set_bind_group(0, &prim.uniform_bg, &[]);
                 pass.set_bind_group(1, &self.textures[prim.texture_bg_idx], &[]);
                 pass.set_bind_group(2, skin_bg, &[]);
+                pass.set_bind_group(3, morph_bg, &[]);
                 pass.set_vertex_buffer(0, prim.vertex_buffer.slice(..));
                 pass.set_index_buffer(prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..prim.index_count, 0, 0..1);
+            }
+            if !strands_drawn && !self.strand_groups.is_empty() {
+                pass.set_pipeline(&self.gpu.strand_pipeline.pipeline);
+                for group in &self.strand_groups {
+                    let skin_bg = self
+                        .skins
+                        .get(group.skin_index)
+                        .map(|s| &s.bind_group)
+                        .unwrap_or(&self.identity_skin_bg);
+                    pass.set_bind_group(0, &group.uniform_bg, &[]);
+                    pass.set_bind_group(1, &group.data_bg, &[]);
+                    pass.set_bind_group(2, skin_bg, &[]);
+                    pass.set_index_buffer(group.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                    let active_strands =
+                        ((group.strand_count as f32 * self.strand_density).round() as u32)
+                            .clamp(1, group.strand_count);
+                    pass.draw_indexed(0..group.index_count, 0, 0..active_strands);
+                }
             }
         }
 
@@ -1641,7 +2346,7 @@ impl AvatarBackend for VrmAvatar {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &target.readback,
+                buffer: &target.readback[cur_slot],
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(target.padded_bytes_per_row),
@@ -1655,35 +2360,133 @@ impl AvatarBackend for VrmAvatar {
             },
         );
 
+        let t_before_submit = std::time::Instant::now();
         let submission = self.gpu.queue.submit(Some(encoder.finish()));
-        let slice = target.readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        let _ = self.gpu.device.poll(wgpu::PollType::Wait {
-            submission_index: submission,
-            timeout: None,
-        });
-        rx.recv()
-            .context("waiting for GPU readback")?
-            .map_err(|e| anyhow!("GPU buffer map failed: {e}"))?;
 
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| anyhow!("GPU map range failed: {e}"))?;
-        let row_bytes = (target.width * 4) as usize;
-        let stride = target.padded_bytes_per_row as usize;
-        for y in 0..target.height as usize {
-            let src = &mapped[y * stride..y * stride + row_bytes];
-            let dst = &mut out.rgba[y * row_bytes..(y + 1) * row_bytes];
-            dst.copy_from_slice(src);
+        let (tx, rx) = std::sync::mpsc::channel();
+        target.readback[cur_slot]
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        target.pending[cur_slot] = Some(PendingReadback { submission, rx });
+        target.write_slot = prev_slot;
+
+        let read_slot = if !target.primed {
+            target.primed = true;
+            Some(cur_slot)
+        } else if target.pending[prev_slot].is_some() {
+            Some(prev_slot)
+        } else {
+            None
+        };
+
+        if let Some(slot) = read_slot {
+            let pending = target.pending[slot].take().expect("pending readback");
+            let _ = self.gpu.device.poll(wgpu::PollType::Wait {
+                submission_index: pending.submission,
+                timeout: None,
+            });
+            pending
+                .rx
+                .recv()
+                .context("waiting for GPU readback")?
+                .map_err(|e| anyhow!("GPU buffer map failed: {e}"))?;
+
+            let slice = target.readback[slot].slice(..);
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|e| anyhow!("GPU map range failed: {e}"))?;
+            let row_bytes = (target.width * 4) as usize;
+            let stride = target.padded_bytes_per_row as usize;
+            if stride == row_bytes {
+                out.rgba[..row_bytes * target.height as usize]
+                    .copy_from_slice(&mapped[..row_bytes * target.height as usize]);
+            } else {
+                for y in 0..target.height as usize {
+                    let src = &mapped[y * stride..y * stride + row_bytes];
+                    let dst = &mut out.rgba[y * row_bytes..(y + 1) * row_bytes];
+                    dst.copy_from_slice(src);
+                }
+            }
+            drop(mapped);
+            target.readback[slot].unmap();
+        } else {
+            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         }
-        drop(mapped);
-        target.readback.unmap();
+        let t_end = std::time::Instant::now();
+        self.last_timings = RenderTimings {
+            physics_ms: t_after_phys.duration_since(t_start).as_secs_f32() * 1e3,
+            encode_ms: t_before_submit.duration_since(t_after_phys).as_secs_f32() * 1e3,
+            gpu_readback_ms: t_end.duration_since(t_before_submit).as_secs_f32() * 1e3,
+        };
 
         Ok(())
     }
+}
+
+fn gltf_image_to_rgba(img: &gltf::image::Data) -> Vec<u8> {
+    match img.format {
+        gltf::image::Format::R8G8B8A8 => img.pixels.clone(),
+        gltf::image::Format::R8G8B8 => {
+            let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
+            for c in img.pixels.chunks_exact(3) {
+                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            out
+        }
+        gltf::image::Format::R8G8 => {
+            let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
+            for c in img.pixels.chunks_exact(2) {
+                out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
+            }
+            out
+        }
+        gltf::image::Format::R8 => {
+            let mut out = Vec::with_capacity((img.width * img.height * 4) as usize);
+            for &c in &img.pixels {
+                out.extend_from_slice(&[c, c, c, 255]);
+            }
+            out
+        }
+        _ => vec![255; (img.width * img.height * 4) as usize],
+    }
+}
+
+fn sample_channel_nearest(rgba: &[u8], w: u32, h: u32, x: u32, y: u32, tw: u32, th: u32, ch: usize) -> u8 {
+    let sx = ((x as u64 * w as u64) / tw.max(1) as u64).min(w.saturating_sub(1) as u64) as usize;
+    let sy = ((y as u64 * h as u64) / th.max(1) as u64).min(h.saturating_sub(1) as u64) as usize;
+    rgba[(sy * w as usize + sx) * 4 + ch]
+}
+
+fn pack_mr_ao_textures(
+    images: &[gltf::image::Data],
+    mr_idx: Option<usize>,
+    ao_idx: Option<usize>,
+) -> (Vec<u8>, u32, u32) {
+    let mr = mr_idx.map(|i| (gltf_image_to_rgba(&images[i]), images[i].width, images[i].height));
+    let ao = ao_idx.map(|i| (gltf_image_to_rgba(&images[i]), images[i].width, images[i].height));
+    let (w, h) = match (&mr, &ao) {
+        (Some((_, mw, mh)), Some((_, aw, ah))) => ((*mw).max(*aw), (*mh).max(*ah)),
+        (Some((_, mw, mh)), None) => (*mw, *mh),
+        (None, Some((_, aw, ah))) => (*aw, *ah),
+        (None, None) => return (vec![255, 255, 255, 255], 1, 1),
+    };
+    let mut out = vec![255u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let off = ((y * w + x) * 4) as usize;
+            out[off] = match &ao {
+                Some((buf, aw, ah)) => sample_channel_nearest(buf, *aw, *ah, x, y, w, h, 0),
+                None => 255,
+            };
+            if let Some((buf, mw, mh)) = &mr {
+                out[off + 1] = sample_channel_nearest(buf, *mw, *mh, x, y, w, h, 1);
+                out[off + 2] = sample_channel_nearest(buf, *mw, *mh, x, y, w, h, 2);
+            }
+        }
+    }
+    (out, w, h)
 }
 
 fn read_raw_gltf_json(path: &Path) -> Result<serde_json::Value> {
@@ -1816,6 +2619,7 @@ fn parse_vrm_metadata(
     Option<String>,
     bool,
     HashMap<usize, [f32; 4]>,
+    HashSet<usize>,
 ) {
     let mut human_bones = HashMap::new();
     let mut bindings: BTreeMap<String, Vec<MorphBinding>> = BTreeMap::new();
@@ -1823,23 +2627,45 @@ fn parse_vrm_metadata(
     let mut name = None;
     let mut is_vrm1 = false;
     let mut material_shades = HashMap::new();
+    let mut mtoon_materials = HashSet::new();
 
     if let Some(mats) = raw.get("materials").and_then(|v| v.as_array()) {
         for (idx, m) in mats.iter().enumerate() {
-            if let Some(shade) = m
-                .pointer("/extensions/VRMC_materials_mtoon/shadeColorFactor")
-                .and_then(|v| v.as_array())
-            {
-                if shade.len() >= 3 {
-                    material_shades.insert(
-                        idx,
-                        [
-                            shade[0].as_f64().unwrap_or(0.8) as f32,
-                            shade[1].as_f64().unwrap_or(0.8) as f32,
-                            shade[2].as_f64().unwrap_or(0.8) as f32,
-                            1.0,
-                        ],
-                    );
+            if let Some(mtoon) = m.pointer("/extensions/VRMC_materials_mtoon") {
+                mtoon_materials.insert(idx);
+                if let Some(shade) = mtoon.get("shadeColorFactor").and_then(|v| v.as_array()) {
+                    if shade.len() >= 3 {
+                        material_shades.insert(
+                            idx,
+                            [
+                                shade[0].as_f64().unwrap_or(0.8) as f32,
+                                shade[1].as_f64().unwrap_or(0.8) as f32,
+                                shade[2].as_f64().unwrap_or(0.8) as f32,
+                                1.0,
+                            ],
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(mprops) = raw.pointer("/extensions/VRM/materialProperties").and_then(|v| v.as_array()) {
+        for (idx, mp) in mprops.iter().enumerate() {
+            let shader = mp.get("shader").and_then(|v| v.as_str()).unwrap_or("");
+            if shader.to_ascii_lowercase().contains("mtoon") {
+                mtoon_materials.insert(idx);
+                if let Some(shade) = mp.pointer("/vectorProperties/_ShadeColor").and_then(|v| v.as_array()) {
+                    if shade.len() >= 3 {
+                        material_shades.insert(
+                            idx,
+                            [
+                                shade[0].as_f64().unwrap_or(0.8) as f32,
+                                shade[1].as_f64().unwrap_or(0.8) as f32,
+                                shade[2].as_f64().unwrap_or(0.8) as f32,
+                                1.0,
+                            ],
+                        );
+                    }
                 }
             }
         }
@@ -2001,15 +2827,16 @@ fn parse_vrm_metadata(
         name,
         is_vrm1,
         material_shades,
+        mtoon_materials,
     )
 }
 
-fn extract_mat_rotation(m: Mat4) -> Quat {
+pub(crate) fn extract_mat_rotation(m: Mat4) -> Quat {
     let (_, rot, _) = m.to_scale_rotation_translation();
     rot.normalize()
 }
 
-fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+pub(crate) fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     let ab = b - a;
     let len_sq = ab.length_squared();
     if len_sq < 1e-10 {
@@ -2072,13 +2899,12 @@ fn build_spring_joint(
     })
 }
 
-fn parse_spring_bones(
+fn parse_spring_colliders(
     raw: &serde_json::Value,
-    nodes: &[NodeRest],
     world_mats: &[Mat4],
-) -> (Vec<SpringCollider>, Vec<SpringChain>) {
+) -> (Vec<SpringCollider>, Vec<Vec<usize>>) {
     let mut colliders = Vec::new();
-    let mut chains = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
 
     if let Some(sb) = raw.pointer("/extensions/VRMC_springBone") {
         if let Some(arr) = sb.get("colliders").and_then(|v| v.as_array()) {
@@ -2107,7 +2933,7 @@ fn parse_spring_bones(
             }
         }
 
-        let groups: Vec<Vec<usize>> = sb
+        groups = sb
             .get("colliderGroups")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -2125,9 +2951,56 @@ fn parse_spring_bones(
                     .collect()
             })
             .unwrap_or_default();
+    } else if let Some(sec) = raw.pointer("/extensions/VRM/secondaryAnimation") {
+        if let Some(cgs) = sec.get("colliderGroups").and_then(|v| v.as_array()) {
+            for cg in cgs {
+                let mut ids = Vec::new();
+                if let Some(node) = cg.get("node").and_then(|v| v.as_u64()).map(|n| n as usize) {
+                    if node < world_mats.len() {
+                        if let Some(cs) = cg.get("colliders").and_then(|v| v.as_array()) {
+                            for c in cs {
+                                let off = c.get("offset");
+                                let offset = Vec3::new(
+                                    off.and_then(|o| o.get("x")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                    off.and_then(|o| o.get("y")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                    off.and_then(|o| o.get("z")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                                );
+                                let radius = c.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.05) as f32;
+                                let cid = colliders.len();
+                                colliders.push(SpringCollider {
+                                    node,
+                                    shape: SpringColliderShape::Sphere { offset, radius },
+                                });
+                                ids.push(cid);
+                            }
+                        }
+                    }
+                }
+                groups.push(ids);
+            }
+        }
+    }
 
+    (colliders, groups)
+}
+
+fn parse_spring_chains(
+    raw: &serde_json::Value,
+    nodes: &[NodeRest],
+    world_mats: &[Mat4],
+    groups: &[Vec<usize>],
+    replaced_springs: &HashSet<String>,
+) -> Vec<SpringChain> {
+    let mut chains = Vec::new();
+
+    if let Some(sb) = raw.pointer("/extensions/VRMC_springBone") {
         if let Some(springs) = sb.get("springs").and_then(|v| v.as_array()) {
             for sp in springs {
+                if let Some(sp_name) = sp.get("name").and_then(|v| v.as_str()) {
+                    if replaced_springs.contains(sp_name) {
+                        continue;
+                    }
+                }
                 let center_node = sp
                     .get("center")
                     .and_then(|v| v.as_u64())
@@ -2196,34 +3069,6 @@ fn parse_spring_bones(
             }
         }
     } else if let Some(sec) = raw.pointer("/extensions/VRM/secondaryAnimation") {
-        let mut group_map: Vec<Vec<usize>> = Vec::new();
-        if let Some(cgs) = sec.get("colliderGroups").and_then(|v| v.as_array()) {
-            for cg in cgs {
-                let mut ids = Vec::new();
-                if let Some(node) = cg.get("node").and_then(|v| v.as_u64()).map(|n| n as usize) {
-                    if node < world_mats.len() {
-                        if let Some(cs) = cg.get("colliders").and_then(|v| v.as_array()) {
-                            for c in cs {
-                                let off = c.get("offset");
-                                let offset = Vec3::new(
-                                    off.and_then(|o| o.get("x")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                                    off.and_then(|o| o.get("y")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                                    off.and_then(|o| o.get("z")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                                );
-                                let radius = c.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.05) as f32;
-                                let cid = colliders.len();
-                                colliders.push(SpringCollider {
-                                    node,
-                                    shape: SpringColliderShape::Sphere { offset, radius },
-                                });
-                                ids.push(cid);
-                            }
-                        }
-                    }
-                }
-                group_map.push(ids);
-            }
-        }
         if let Some(bgs) = sec.get("boneGroups").and_then(|v| v.as_array()) {
             for bg in bgs {
                 let hit_radius = bg.get("hitRadius").and_then(|v| v.as_f64()).unwrap_or(0.02) as f32;
@@ -2248,7 +3093,7 @@ fn parse_spring_bones(
                 if let Some(cgs) = bg.get("colliderGroups").and_then(|v| v.as_array()) {
                     for cg in cgs {
                         if let Some(gi) = cg.as_u64().map(|x| x as usize) {
-                            if let Some(list) = group_map.get(gi) {
+                            if let Some(list) = groups.get(gi) {
                                 chain_colliders.extend_from_slice(list);
                             }
                         }
@@ -2298,5 +3143,5 @@ fn parse_spring_bones(
         }
     }
 
-    (colliders, chains)
+    chains
 }

@@ -69,15 +69,21 @@ impl FrameExchange {
                 if dst.len() < expected_rgba {
                     return None;
                 }
-                let force_opaque = fmt == OutputFormat::Bgrx;
+                let alpha_or: u32 = if fmt == OutputFormat::Bgrx {
+                    0xFF00_0000
+                } else {
+                    0
+                };
                 for (s, d) in guard[..expected_rgba]
                     .chunks_exact(4)
                     .zip(dst[..expected_rgba].chunks_exact_mut(4))
                 {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = if force_opaque { 255 } else { s[3] };
+                    let px = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+                    let bgra = (px & 0xFF00_FF00)
+                        | ((px & 0x00FF_0000) >> 16)
+                        | ((px & 0x0000_00FF) << 16)
+                        | alpha_or;
+                    d.copy_from_slice(&bgra.to_ne_bytes());
                 }
                 Some(((width * 4) as i32, expected_rgba as u32))
             }
@@ -219,7 +225,7 @@ fn run_camera_loop(
         "device.class" => "video/capture",
         "node.virtual" => "true",
         "node.pause-on-idle" => "false",
-        "priority.session" => "1000",
+        "priority.session" => "500",
     };
 
     let stream = pw::stream::StreamRc::new(core, &config.node_name, props)?;
