@@ -9,6 +9,7 @@ anyhow.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 gltf.workspace = true
+half.workspace = true
 image.workspace = true
 pollster.workspace = true
 serde_json.workspace = true

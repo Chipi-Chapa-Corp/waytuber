@@ -1,0 +1,12 @@
+waytuber mood weights
+
+mood.bin holds linear weights that read a smile, lowered or raised brows, an
+open jaw and a pout from where the 729 face marks lie, for a person never seen
+before, and how far each of these moves the marks. It was fitted for waytuber.
+
+Fitted on:
+Marks of our own face network on videos of Kinetics-600 by Google, CC BY 4.0,
+https://github.com/cvdfoundation/kinetics-dataset
+Blendshape scores of MediaPipe Face Landmarker by Google, Apache 2.0,
+https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker
+No picture or video is part of this file.

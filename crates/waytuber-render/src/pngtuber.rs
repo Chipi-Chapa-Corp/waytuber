@@ -146,8 +146,9 @@ impl AvatarBackend for PngTuberAvatar {
         tracking: &TrackingFrame,
         pose: &PoseOverride,
         out: &mut FrameBuffer,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         out.clear(ctx.background);
+        out.filmed = ctx.filmed;
         let sprite = self.select_sprite(tracking);
         let sw = sprite.width() as f32;
         let sh = sprite.height() as f32;
@@ -252,6 +253,6 @@ impl AvatarBackend for PngTuberAvatar {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 }

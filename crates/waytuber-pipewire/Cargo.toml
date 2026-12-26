@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+image.workspace = true
 pipewire.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 waytuber-core.workspace = true
+zune-jpeg.workspace = true

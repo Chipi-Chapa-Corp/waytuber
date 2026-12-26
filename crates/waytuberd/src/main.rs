@@ -1,3 +1,6 @@
+mod homecoming;
+mod microphone;
+mod mirror;
 mod service;
 
 use anyhow::{Context, Result};
@@ -35,15 +38,28 @@ struct Args {
     always_render: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+const CALL_NICE: i32 = -11;
+
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("waytuberd=info,waytuber_pipewire=info,waytuber_render=info,waytuber_portals=info")),
         )
         .init();
+    if let Err(refused) = rustix::process::setpriority_process(None, CALL_NICE) {
+        tracing::info!("no head start over other programs: {refused}");
+    }
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        report(panic);
+        std::process::abort();
+    }));
+    serve()
+}
 
+#[tokio::main]
+async fn serve() -> Result<()> {
     let args = Args::parse();
     let mut paths = AppPaths::discover()?;
     if let Some(cfg_path) = args.config {
@@ -72,6 +88,8 @@ async fn main() -> Result<()> {
     }
 
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel::<()>();
+    let (_present, gone) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("waytuber-memory".into()).spawn(move || homecoming::watch(gone))?;
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<waytuber_core::DaemonEvent>();
 
     let controller = Arc::new(DaemonController::start(paths, config, event_tx, shutdown_tx).await?);
@@ -101,6 +119,15 @@ async fn main() -> Result<()> {
         }
     });
 
+    let hotplug_ctrl = controller.clone();
+    let hotplug_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            hotplug_ctrl.try_hotplug_camera().await;
+        }
+    });
+
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("received SIGINT, shutting down waytuberd");
@@ -113,6 +140,7 @@ async fn main() -> Result<()> {
         }
     }
 
+    hotplug_task.abort();
     signal_task.abort();
     controller.shutdown().await;
     Ok(())

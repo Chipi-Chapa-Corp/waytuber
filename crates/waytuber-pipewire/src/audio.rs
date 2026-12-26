@@ -10,7 +10,6 @@ use std::thread::{self, JoinHandle};
 
 pub struct MicMeter {
     rms: AtomicU32,
-    zcr: AtomicU32,
     connected: AtomicBool,
 }
 
@@ -18,7 +17,6 @@ impl MicMeter {
     pub fn new() -> Self {
         Self {
             rms: AtomicU32::new(0.0f32.to_bits()),
-            zcr: AtomicU32::new(0.0f32.to_bits()),
             connected: AtomicBool::new(false),
         }
     }
@@ -27,17 +25,12 @@ impl MicMeter {
         f32::from_bits(self.rms.load(Ordering::Relaxed))
     }
 
-    pub fn zcr(&self) -> f32 {
-        f32::from_bits(self.zcr.load(Ordering::Relaxed))
-    }
-
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
     }
 
-    fn update(&self, rms: f32, zcr: f32) {
+    fn update(&self, rms: f32) {
         self.rms.store(rms.to_bits(), Ordering::Relaxed);
-        self.zcr.store(zcr.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -58,7 +51,11 @@ pub struct MicMonitorHandle {
 }
 
 impl MicMonitorHandle {
-    pub fn start(meter: Arc<MicMeter>) -> Result<Self> {
+    pub fn start(
+        meter: Arc<MicMeter>,
+        rate: u32,
+        hear: impl FnMut(&[f32]) + Send + 'static,
+    ) -> Result<Self> {
         crate::init_pipewire();
         let (tx, rx) = pw::channel::channel::<AudioCommand>();
         let meter_clone = meter.clone();
@@ -66,11 +63,11 @@ impl MicMonitorHandle {
         let thread = thread::Builder::new()
             .name("waytuber-pw-mic".to_string())
             .spawn(move || {
-                if let Err(err) = run_mic_loop(meter_clone.clone(), rx) {
+                if let Err(err) = run_mic_loop(meter_clone.clone(), rate, hear, rx) {
                     tracing::warn!("PipeWire mic monitor stopped: {err:#}");
                 }
                 meter_clone.connected.store(false, Ordering::Relaxed);
-                meter_clone.update(0.0, 0.0);
+                meter_clone.update(0.0);
             })?;
 
         Ok(Self {
@@ -101,7 +98,12 @@ impl Drop for MicMonitorHandle {
     }
 }
 
-fn run_mic_loop(meter: Arc<MicMeter>, rx: pw::channel::Receiver<AudioCommand>) -> Result<()> {
+fn run_mic_loop(
+    meter: Arc<MicMeter>,
+    rate: u32,
+    mut hear: impl FnMut(&[f32]) + 'static,
+    rx: pw::channel::Receiver<AudioCommand>,
+) -> Result<()> {
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextBox::new(mainloop.loop_(), None)?;
     let core = context.connect(None)?;
@@ -142,32 +144,20 @@ fn run_mic_loop(meter: Arc<MicMeter>, rx: pw::channel::Receiver<AudioCommand>) -
                 return;
             }
             let bytes = &raw[chunk_off..chunk_off + chunk_size];
-            let sample_count = bytes.len() / 4;
-            if sample_count == 0 {
-                return;
-            }
-
-            let mut sum_sq = 0.0f32;
-            let mut crossings = 0u32;
-            let mut prev = 0.0f32;
-            for chunk in bytes.chunks_exact(4) {
-                let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                sum_sq += s * s;
-                if (prev >= 0.0 && s < 0.0) || (prev < 0.0 && s >= 0.0) {
-                    crossings += 1;
-                }
-                prev = s;
-            }
-            let rms = (sum_sq / sample_count as f32).sqrt();
-            let zcr = crossings as f32 / sample_count as f32;
-            meter_proc.update(rms, zcr);
+            let sound: Vec<f32> = bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            let power = sound.iter().map(|s| s * s).sum::<f32>() / sound.len() as f32;
+            meter_proc.update(power.sqrt());
+            hear(&sound);
         })
         .register()?;
 
     let mut audio_info = spa::param::audio::AudioInfoRaw::new();
     audio_info.set_format(spa::param::audio::AudioFormat::F32LE);
     audio_info.set_channels(1);
-    audio_info.set_rate(48_000);
+    audio_info.set_rate(rate);
 
     let obj = spa::pod::Object {
         type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
@@ -183,9 +173,7 @@ fn run_mic_loop(meter: Arc<MicMeter>, rx: pw::channel::Receiver<AudioCommand>) -
     stream.connect(
         spa::utils::Direction::Input,
         None,
-        pw::stream::StreamFlags::AUTOCONNECT
-            | pw::stream::StreamFlags::MAP_BUFFERS
-            | pw::stream::StreamFlags::RT_PROCESS,
+        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
         &mut params,
     )?;
 
