@@ -211,7 +211,7 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
     tr_title_row.append(&tr_badge);
 
     let tr_instruction = gtk::Label::new(Some(
-        "Record short emote clips to train custom eyes.onnx (blinks & winks) and tongue.onnx models locally.",
+        "Record 5 single-gesture clips to train personal eyes.onnx (blinks/winks/wide).",
     ));
     tr_instruction.set_xalign(0.0);
     tr_instruction.set_wrap(true);
@@ -360,7 +360,7 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
         .build();
     let face_row = adw::SwitchRow::builder()
         .title("Face & Body Camera")
-        .subtitle("Full 16:9 MJPG tracking with MediaPipe + personal CNNs")
+        .subtitle("Native Rust ONNX GPU tracking (face, hands, body, 3-axis tongue)")
         .build();
     let cam_dev_row = adw::EntryRow::builder()
         .title("Physical Camera (empty = auto)")
@@ -429,7 +429,7 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
     reset_nn_btn.add_css_class("tonal-pill");
     reset_nn_btn.set_valign(gtk::Align::Center);
     let nn_status_row = adw::ActionRow::builder()
-        .title("Trained Neural Models (eyes.onnx / tongue.onnx)")
+        .title("Trained Neural Models (eyes.onnx)")
         .subtitle("Using base MediaPipe tracker")
         .build();
     nn_status_row.add_suffix(&reset_nn_btn);
@@ -463,6 +463,7 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
 
     // Spacebar shortcut for recording in Train tab; Escape cancels active session
     let key_ctrl = gtk::EventControllerKey::new();
+    key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let client = client.clone();
         let stack = stack.clone();
@@ -678,14 +679,11 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
                 .unwrap_or_default();
             client.send(DaemonRequest::ConfigureTracking(TrackingConfig {
                 mic_enabled: mic_row.is_active(),
-                mic_threshold: base.mic_threshold,
                 mic_gain: mic_gain_row.value() as f32,
                 vmc_enabled: vmc_row.is_active(),
-                vmc_port: base.vmc_port,
                 camera_portal_enabled: face_row.is_active(),
                 idle_enabled: idle_row.is_active(),
-                camera_device: base.camera_device,
-                debug_overlay: base.debug_overlay,
+                ..base
             }));
         })
     };
@@ -816,8 +814,11 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
     // 140ms D-Bus response drain + fast poll timer
     let resp_rx = Rc::new(RefCell::new(resp_rx));
     let poll_tick = Rc::new(Cell::new(0u32));
+    let last_preview_live = Rc::new(Cell::new(false));
     {
         let client = client.clone();
+        let preview = preview.clone();
+        let last_preview_live = last_preview_live.clone();
         let syncing = syncing_settings.clone();
         let resp_rx = resp_rx.clone();
         let state = state.clone();
@@ -925,6 +926,12 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
                 }
             }
 
+            let preview_live = preview.borrow().is_live();
+            if preview_live != last_preview_live.get() {
+                last_preview_live.set(preview_live);
+                got_update = true;
+            }
+
             if got_update {
                 let (cal_snap, tr_snap, status_snap, models_snap) = {
                     let st = state.borrow();
@@ -938,6 +945,7 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
                 render_calibration_ui(
                     &cal_snap,
                     status_snap.as_ref(),
+                    preview_live,
                     &cal_status_pill,
                     &cal_segments,
                     &cal_title,
@@ -951,6 +959,7 @@ fn build_ui(app: &adw::Application, initial_tab: &str) {
                 );
                 render_training_ui(
                     &tr_snap,
+                    preview_live,
                     &tr_status_pill,
                     &tr_title,
                     &tr_badge,
@@ -1057,6 +1066,7 @@ fn make_preview_stage(pic: &gtk::Picture, badge: &gtk::Label) -> gtk::Overlay {
 fn render_calibration_ui(
     cal: &CalibrationState,
     status: Option<&DaemonStatus>,
+    preview_live: bool,
     status_pill: &gtk::Label,
     segments: &[gtk::ProgressBar],
     title: &gtk::Label,
@@ -1069,7 +1079,10 @@ fn render_calibration_ui(
     next_btn: &gtk::Button,
 ) {
     let face_ok = cal.face_detected || status.is_some_and(|s| s.tracking.face_detected);
-    if face_ok {
+    if !preview_live {
+        status_pill.set_label("Virtual camera reconnecting…");
+        status_pill.remove_css_class("status-pill-ok");
+    } else if face_ok {
         if cal.hands_detected > 0 {
             status_pill.set_label(&format!(
                 "Face · {} {}",
@@ -1085,8 +1098,10 @@ fn render_calibration_ui(
         status_pill.remove_css_class("status-pill-ok");
     }
 
+    let total_steps = cal.total_steps.max(1);
     for (i, pb) in segments.iter().enumerate() {
         let idx = i as u32;
+        pb.set_visible(idx < total_steps);
         if cal.completed || (cal.active && idx < cal.step_index) {
             pb.set_fraction(1.0);
             pb.add_css_class("segment-done");
@@ -1102,21 +1117,29 @@ fn render_calibration_ui(
     clear_box(checklist_box);
 
     if cal.completed {
-        title.set_label("Calibration saved");
+        title.set_label(if cal.step_title.is_empty() {
+            "Calibration saved"
+        } else {
+            &cal.step_title
+        });
         badge.set_label("Done");
-        instruction.set_label(
-            "Personal camera angle, head range, blinks, expressions, and limb tracking are active.",
-        );
+        instruction.set_label(if cal.instruction.is_empty() {
+            "Personal 3D face anatomy and neutral anchor are saved and active."
+        } else {
+            &cal.instruction
+        });
         hold_bar.set_visible(false);
         back_btn.set_label("Reset");
         back_btn.set_visible(true);
         skip_btn.set_visible(false);
+        next_btn.set_sensitive(true);
         next_btn.set_label("Recalibrate");
     } else if cal.active {
+        let fitting = cal.step_id == "fitting";
         title.set_label(&cal.step_title);
-        badge.set_label(&format!("{} / {}", cal.step_index + 1, cal.total_steps.max(1)));
+        badge.set_label(&format!("{} / {}", cal.step_index + 1, total_steps));
         instruction.set_label(&cal.instruction);
-        hold_bar.set_visible(cal.step_id == "neutral");
+        hold_bar.set_visible(true);
         hold_bar.set_fraction((cal.step_progress as f64).clamp(0.0, 1.0));
         for item in &cal.checklist {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -1137,23 +1160,27 @@ fn render_calibration_ui(
             checklist_box.append(&row);
         }
         back_btn.set_label(if cal.step_index > 0 { "Back" } else { "Cancel" });
-        back_btn.set_visible(true);
-        skip_btn.set_visible(true);
-        next_btn.set_label(if cal.step_index + 1 >= cal.total_steps {
+        back_btn.set_visible(!fitting);
+        skip_btn.set_visible(!fitting);
+        next_btn.set_sensitive(!fitting);
+        next_btn.set_label(if fitting {
+            "Fitting…"
+        } else if cal.step_index + 1 >= total_steps {
             "Finish"
         } else {
             "Next"
         });
     } else {
-        title.set_label("Guided Calibration");
+        title.set_label("3D Face Calibration");
         badge.set_label(if cal.profile_saved { "Saved" } else { "Ready" });
         instruction.set_label(
-            "Walk through 6 quick steps (head, eyes, mouth, arms, hands) so tracking matches your camera angle and face.",
+            "2 quick steps (10s total): hold a relaxed face for 3s, then turn & smile for 7s so the 3D tracker fits your face.",
         );
         hold_bar.set_visible(false);
         back_btn.set_label("Reset");
         back_btn.set_visible(cal.profile_saved);
         skip_btn.set_visible(false);
+        next_btn.set_sensitive(true);
         next_btn.set_label(if cal.profile_saved {
             "Recalibrate"
         } else {
@@ -1165,6 +1192,7 @@ fn render_calibration_ui(
 #[allow(clippy::too_many_arguments)]
 fn render_training_ui(
     tr: &TrainingState,
+    preview_live: bool,
     status_pill: &gtk::Label,
     title: &gtk::Label,
     badge: &gtk::Label,
@@ -1188,7 +1216,9 @@ fn render_training_ui(
 
     match tr.phase.as_str() {
         "capture" | "ready" => {
-            if tr.recording && tr.countdown_sec > 0.05 {
+            if !preview_live {
+                status_pill.set_label("Virtual camera reconnecting…");
+            } else if tr.recording && tr.countdown_sec > 0.05 {
                 status_pill.set_label(&format!("Get ready… {:.1}s", tr.countdown_sec));
                 status_pill.add_css_class("status-pill-rec");
             } else if tr.recording {
@@ -1264,7 +1294,7 @@ fn render_training_ui(
             });
             badge.set_label(&format!("Epoch {} / {}", tr.epoch, tr.total_epochs.max(1)));
             instruction.set_label(
-                "Training custom eyes.onnx (blinks/winks) and tongue.onnx CNNs on your recorded clips.",
+                "Training a custom eyes.onnx (blinks/winks/wide) CNN on your clips.",
             );
             progress_bar.set_visible(true);
             progress_bar.set_fraction((tr.progress as f64).clamp(0.02, 1.0));
@@ -1292,7 +1322,7 @@ fn render_training_ui(
             title.set_label("Training complete");
             badge.set_label(&format!("{:.1}s", tr.elapsed_sec));
             instruction.set_label(
-                "Your personal eyes.onnx and tongue.onnx models are saved and hot-loaded into waytuberd.",
+                "Your personal eyes.onnx model is saved and hot-loaded into waytuberd.",
             );
             progress_bar.set_visible(true);
             progress_bar.set_fraction(1.0);
@@ -1348,7 +1378,7 @@ fn render_training_ui(
                 "Active"
             });
             instruction.set_label(
-                "Record 7 guided emotes (~30 seconds) to train personal Sigrid-style eyes.onnx and tongue.onnx models locally.",
+                "Record 5 guided emotes (~20 seconds) to train a personal Sigrid-style eyes.onnx model locally.",
             );
             progress_bar.set_visible(false);
             metrics_label.set_visible(tr.total_captured > 0);
@@ -1505,11 +1535,10 @@ fn sync_settings_ui(
         "Not calibrated yet"
     });
     nn_status_row.set_subtitle(
-        match (st.tracking.eyes_model_loaded, st.tracking.tongue_model_loaded) {
-            (true, true) => "Active: eyes.onnx + tongue.onnx",
-            (true, false) => "Active: eyes.onnx",
-            (false, true) => "Active: tongue.onnx",
-            (false, false) => "Not trained yet — open Train tab to record & train",
+        if st.tracking.eyes_model_loaded {
+            "Active: eyes.onnx"
+        } else {
+            "Not trained yet — open Train tab to record & train"
         },
     );
 }

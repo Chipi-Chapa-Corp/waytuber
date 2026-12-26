@@ -55,6 +55,7 @@ trait WaytuberDaemon {
         idle_enabled: bool,
     ) -> zbus::Result<String>;
     fn set_tracking_camera(&self, device: &str) -> zbus::Result<String>;
+    fn set_objects(&self, props: bool, camera_cutouts: bool) -> zbus::Result<String>;
     fn set_debug_overlay(&self, enabled: bool) -> zbus::Result<String>;
     fn recalibrate(&self) -> zbus::Result<String>;
     fn set_notifications_enabled(&self, enabled: bool) -> zbus::Result<bool>;
@@ -233,6 +234,13 @@ enum TrackingAction {
     Debug {
         #[arg(value_enum)]
         state: ToggleState,
+    },
+    #[command(about = "Let the avatar hold and wear what you do")]
+    Objects {
+        #[arg(value_enum, help = "3D props for mugs, bottles, phones, headphones and alike")]
+        props: ToggleState,
+        #[arg(long, value_enum, default_value = "off", help = "Show other held things as real camera pixels")]
+        camera_cutouts: ToggleState,
     },
     Calibrate,
     Idle {
@@ -681,6 +689,11 @@ async fn main() -> Result<()> {
                 let st: DaemonStatus = serde_json::from_str(&raw)?;
                 print_status(&st, cli.json)?;
             }
+            TrackingAction::Objects { props, camera_cutouts } => {
+                let raw = proxy.set_objects(props.as_bool(), camera_cutouts.as_bool()).await?;
+                let st: DaemonStatus = serde_json::from_str(&raw)?;
+                print_status(&st, cli.json)?;
+            }
             TrackingAction::Calibrate => {
                 let raw = proxy.recalibrate().await?;
                 let st: DaemonStatus = serde_json::from_str(&raw)?;
@@ -809,7 +822,7 @@ fn print_status(st: &DaemonStatus, json: bool) -> Result<()> {
     );
     println!("  Expression: {}", st.active_expression);
     println!(
-        "  Tracking:   mic={} (rms={:.3}) | vmc={}:{} (pkts={}) | cam_portal={} | idle={}",
+        "  Tracking:   mic={} (rms={:.3}) | vmc={}:{} (pkts={}) | cam_portal={} | idle={} | objects={}",
         on_off(st.tracking.config.mic_enabled),
         st.tracking.mic_level,
         on_off(st.tracking.config.vmc_enabled),
@@ -817,6 +830,10 @@ fn print_status(st: &DaemonStatus, json: bool) -> Result<()> {
         st.tracking.vmc_packets_received,
         on_off(st.tracking.config.camera_portal_enabled),
         on_off(st.tracking.config.idle_enabled),
+        match (st.tracking.config.objects.props, st.tracking.objects_ready) {
+            (true, false) => "no weights, see Objects in the README",
+            (props, _) => on_off(props),
+        },
     );
     println!(
         "  Render:     {:.1} fps ({} frames)",

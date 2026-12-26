@@ -186,7 +186,7 @@ fn encode_attr_ints(name: &str, vals: &[i64]) -> Vec<u8> {
     let mut out = Vec::new();
     write_str_field(&mut out, 1, name);
     for &v in vals {
-        write_varint_field(&mut out, 7, v as u64);
+        write_varint_field(&mut out, 8, v as u64);
     }
     write_varint_field(&mut out, 20, 7);
     out

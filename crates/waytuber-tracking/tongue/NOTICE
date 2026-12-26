@@ -1,0 +1,14 @@
+waytuber tongue network
+
+tongue.onnx was trained from scratch for waytuber. It takes a 64 by 64 pixel
+picture of the mouth and answers how far the tongue is out, where its tip is,
+and whether something covers the mouth.
+
+Training pictures:
+FairFace by Kimmo Karkkainen and Jungseock Joo, CC BY 4.0,
+https://github.com/joojs/fairface
+Tongue pictures from color-classification-opensource by TongueProjectTCM, MIT,
+https://github.com/TongueProjectTCM/color-classification-opensource
+Frames of videos of Kinetics-600 by Google, CC BY 4.0,
+https://github.com/cvdfoundation/kinetics-dataset
+Frames of the replay clips used to judge the tracking.

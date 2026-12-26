@@ -98,7 +98,7 @@ impl CalibrationProfile {
     }
 
     pub fn apply_arkit(&self, name: &str, raw: f32) -> Option<f32> {
-        if !self.calibrated {
+        if !self.calibrated || name == "mouthClose" {
             return None;
         }
         let rest = self.arkit_rest.get(name).copied().unwrap_or(0.0);
@@ -501,6 +501,9 @@ impl CalibrationSession {
                     self.blink_sum[0] += f.blink_left;
                     self.blink_sum[1] += f.blink_right;
                     for (k, &v) in &f.arkit {
+                        if k == "mouthClose" {
+                            continue;
+                        }
                         *self.arkit_sum.entry(k.clone()).or_insert(0.0) += v;
                     }
                     if self.rest_arm_left.is_none() {
@@ -569,6 +572,9 @@ impl CalibrationSession {
             StepKind::Face => {
                 if f.detected {
                     for (k, &v) in &f.arkit {
+                        if k == "mouthClose" {
+                            continue;
+                        }
                         if v > 0.18 {
                             let entry = self.draft.arkit_peak.entry(k.clone()).or_insert(0.0);
                             *entry = entry.max(v.clamp(0.0, 1.0));

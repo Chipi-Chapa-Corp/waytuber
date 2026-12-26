@@ -12,7 +12,7 @@ Wayland-first VTuber virtual camera daemon (`waytuberd`) and CLI (`waytuber`) wr
 - **Tracking Inputs**:
   - **PipeWire Mic Lip-Sync**: Connects directly to your default PipeWire microphone for real-time audio envelope & vowel visemes.
   - **VMC / OSC UDP (port 39539)**: Standard Virtual Motion Capture protocol (`/VMC/Ext/Bone/Pos`, `/VMC/Ext/Blend/Val`, `/VMC/Ext/Blend/Apply`).
-  - **Camera Portal Tracker**: Optional physical webcam input opened strictly through `org.freedesktop.portal.Camera`.
+  - **Camera Portal Tracker**: Optional physical webcam input opened strictly through `org.freedesktop.portal.Camera`. It films only while somebody watches the avatar. After installing the tracking weights, prepare them once with `scripts/prepare_networks.py SIGRID_MASK/work/models/weights` (needs `onnx`).
   - **Procedural Idle Animator**: Natural blinking, breathing, and sway.
 - **XDG Desktop Portals**: `FileChooser` (`waytuber model pick`), `GlobalShortcuts`, `Camera`, `Notification`, `Background`, and `Settings` (accent color).
 - **UI-Ready IPC**: Session D-Bus service `io.github.waytuber.Daemon` at `/io/github/waytuber/Daemon` with methods, properties, and live JSON `Event` signals, plus `waytuber --json` and `waytuber watch --json` for Hyprland, Waybar, Quickshell, and GNOME Shell Extensions.
@@ -52,6 +52,25 @@ waytuber snapshot preview.png
 
 # Stream live JSON events (Waybar / Quickshell / Eww)
 waytuber watch --initial
+```
+
+## Objects
+
+The avatar can hold and wear what you do: mugs, bottles, cans, phones, toilet rolls, chips bags, headphones, glasses and hats become 3D props. The weights are not bundled: `objects.onnx` is [D-FINE-S trained on Objects365](https://huggingface.co/onnx-community/dfine_s_obj365-ONNX) (Apache-2.0 code and weights; its authors warn that the Objects365 dataset terms may restrict commercial use).
+
+```bash
+cd ~/.local/share/waytuber/tracking
+curl -Lo objects.onnx https://huggingface.co/onnx-community/dfine_s_obj365-ONNX/resolve/main/onnx/model.onnx
+waytuber tracking objects on
+```
+
+Any other thing in your hand can be shown as its real picture. This puts camera pixels into the output, so it is off by default. It also needs the [SlimSAM](https://huggingface.co/Xenova/slimsam-77-uniform) segmenter (Apache-2.0):
+
+```bash
+for part in encoder:vision_encoder decoder:prompt_encoder_mask_decoder; do
+  curl -Lo objects-mask-${part%%:*}.onnx https://huggingface.co/Xenova/slimsam-77-uniform/resolve/main/onnx/${part##*:}.onnx
+done
+waytuber tracking objects on --camera-cutouts on
 ```
 
 ## Fedora Silverblue (Zero Host Installs)

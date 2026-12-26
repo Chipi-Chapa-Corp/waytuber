@@ -1,3 +1,5 @@
+use crate::mirror::Mirror;
+use crate::microphone::Microphone;
 use anyhow::{Context, Result, anyhow};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -8,18 +10,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 use waytuber_core::{
-    AppPaths, CalibrationState, CameraConfig, ColorRgba, DaemonEvent, DaemonStatus, ModelEntry,
+    AppPaths, CalibrationState, CameraConfig, ColorRgba, DaemonEvent, DaemonStatus, ModelEntry, ObjectsConfig,
     PortalCapabilities, PoseOverride, TrackingConfig, TrackingStatus, TrainingState,
     WaytuberConfig, discover_models, resolve_model_spec,
 };
 use waytuber_pipewire::{
-    FrameExchange, MicMeter, MicMonitorHandle, PortalCameraHandle, PortalCameraTelemetry,
+    FrameExchange, MicMonitorHandle, PortalCameraHandle, PortalCameraTelemetry, Screen, TrackedFrame,
     VirtualCameraHandle,
 };
 use waytuber_portals::{
     SHORTCUT_CYCLE_EXPRESSION, SHORTCUT_RESET_POSE, SHORTCUT_TOGGLE_CAMERA, SHORTCUT_TOGGLE_MIC,
 };
-use waytuber_render::RenderEngine;
+use waytuber_render::{RenderContext, RenderEngine};
 use waytuber_tracking::{
     CalibrationProfile, ExternalTrackingInput, PersonalModels, RecordedDataset, TrackingCombiner,
     TrainingCaptureSession, VmcReceiver, VmcState, spawn_training_job,
@@ -27,6 +29,34 @@ use waytuber_tracking::{
 use zbus::fdo;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
+
+const IDLE_POLL: Duration = Duration::from_millis(20);
+
+fn make_native_tracker_factory(
+    config: &TrackingConfig,
+    objects_dir: PathBuf,
+    study: Option<Arc<waytuber_tracking::StudyController>>,
+) -> Option<waytuber_pipewire::capture::NativeTrackerFactory> {
+    let dir = waytuber_tracking::discover_sigrid_mask_dir()?;
+    let (diagonal_fov_deg, objects) = (config.camera_diagonal_fov_deg, config.objects);
+    tracing::info!(dir = %dir.display(), "found native sigrid ONNX mask assets");
+    Some(Box::new(move || {
+        match waytuber_tracking::NativeSigridTracker::load_live(&dir, diagonal_fov_deg, study.clone()) {
+            Ok(mut tracker) => {
+                if (objects.props || objects.camera_cutouts)
+                    && let Err(err) = tracker.watch_objects(&objects_dir, objects)
+                {
+                    tracing::warn!(dir = %objects_dir.display(), "the avatar will hold nothing: {err:#}");
+                }
+                Some(Box::new(tracker))
+            }
+            Err(err) => {
+                tracing::error!(dir = %dir.display(), "failed to initialize native sigrid ONNX tracker: {err:#}");
+                None
+            }
+        }
+    }))
+}
 
 enum CalibrationCommand {
     Start,
@@ -78,7 +108,6 @@ struct SharedRenderState {
     pose: PoseOverride,
     manual_expressions: BTreeMap<String, f32>,
     camera_enabled: bool,
-    camera_streaming: bool,
     calibration_active: bool,
     training_capture_active: bool,
 }
@@ -89,7 +118,6 @@ struct RenderMetrics {
     talking: AtomicBool,
     calibrated: AtomicBool,
     eyes_model_loaded: AtomicBool,
-    tongue_model_loaded: AtomicBool,
 }
 
 impl RenderMetrics {
@@ -100,8 +128,54 @@ impl RenderMetrics {
             talking: AtomicBool::new(false),
             calibrated: AtomicBool::new(false),
             eyes_model_loaded: AtomicBool::new(false),
-            tongue_model_loaded: AtomicBool::new(false),
         }
+    }
+}
+
+struct Pace {
+    since: Instant,
+    frames: u32,
+    fresh: u32,
+    delays: Vec<Duration>,
+    last_filmed: Option<Instant>,
+    last_shown: Instant,
+    gap: Duration,
+}
+
+impl Pace {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { since: now, frames: 0, fresh: 0, delays: Vec::new(), last_filmed: None, last_shown: now, gap: Duration::ZERO }
+    }
+
+    fn note(&mut self, filmed: Option<Instant>) {
+        self.frames += 1;
+        if let Some(filmed) = filmed.filter(|_| self.last_filmed != filmed) {
+            self.fresh += 1;
+            self.delays.push(filmed.elapsed());
+        }
+        self.last_filmed = filmed;
+        self.gap = self.gap.max(self.last_shown.elapsed());
+        self.last_shown = Instant::now();
+    }
+
+    fn second_passed(&mut self) -> Option<f32> {
+        let elapsed = self.since.elapsed().as_secs_f32();
+        if elapsed < 1.0 {
+            return None;
+        }
+        self.delays.sort();
+        let fps = self.frames as f32 / elapsed;
+        tracing::debug!(
+            fps,
+            tracked = self.fresh as f32 / elapsed,
+            delay = ?self.delays.get(self.delays.len() / 2),
+            longest = ?self.delays.last(),
+            gap = ?self.gap,
+            "pace"
+        );
+        *self = Self { last_filmed: self.last_filmed, last_shown: self.last_shown, ..Self::new() };
+        Some(fps)
     }
 }
 
@@ -125,11 +199,12 @@ pub struct DaemonController {
     render_tx: std::sync::mpsc::Sender<RenderCommand>,
     render_thread: StdMutex<Option<JoinHandle<()>>>,
     exchange: Arc<FrameExchange>,
-    mic_meter: Arc<MicMeter>,
+    microphone: Microphone,
     vmc_state: VmcState,
     portal_cam_telemetry: Arc<PortalCameraTelemetry>,
     metrics: Arc<RenderMetrics>,
     calibration_state: Arc<StdMutex<CalibrationState>>,
+    sigrid_study: Option<Arc<waytuber_tracking::StudyController>>,
     training_state: Arc<StdMutex<TrainingState>>,
     training_cancel: Arc<AtomicBool>,
     event_tx: mpsc::UnboundedSender<DaemonEvent>,
@@ -157,12 +232,20 @@ impl DaemonController {
             })?;
 
         let exchange = Arc::new(FrameExchange::new(config.camera.width, config.camera.height));
-        let mic_meter = Arc::new(MicMeter::new());
+        let microphone = Microphone::default();
         let vmc_state = VmcState::new();
         let portal_cam_telemetry = Arc::new(PortalCameraTelemetry::new());
         portal_cam_telemetry.set_debug_enabled(config.tracking.debug_overlay);
         let metrics = Arc::new(RenderMetrics::new());
         let calibration_state = Arc::new(StdMutex::new(CalibrationState::default()));
+        let sigrid_study = waytuber_tracking::discover_sigrid_mask_dir()
+            .map(|dir| Arc::new(waytuber_tracking::StudyController::new(&dir)));
+        if let Some(ref study) = sigrid_study {
+            let snap = study.snapshot();
+            metrics
+                .calibrated
+                .store(snap.profile_saved, Ordering::Relaxed);
+        }
         let training_state = Arc::new(StdMutex::new(TrainingState::default()));
         let training_cancel = Arc::new(AtomicBool::new(false));
 
@@ -172,7 +255,6 @@ impl DaemonController {
             pose: config.pose.clone(),
             manual_expressions: BTreeMap::new(),
             camera_enabled: config.camera.auto_start,
-            camera_streaming: false,
             calibration_active: false,
             training_capture_active: false,
         }));
@@ -187,7 +269,7 @@ impl DaemonController {
             render_state.clone(),
             render_rx,
             exchange.clone(),
-            mic_meter.clone(),
+            microphone.clone(),
             vmc_state.clone(),
             portal_cam_telemetry.clone(),
             metrics.clone(),
@@ -219,7 +301,7 @@ impl DaemonController {
         };
 
         let mic = if config.tracking.mic_enabled {
-            match MicMonitorHandle::start(mic_meter.clone()) {
+            match microphone.listen() {
                 Ok(m) => Some(m),
                 Err(err) => {
                     tracing::warn!("could not start PipeWire mic lip-sync monitor: {err:#}");
@@ -244,10 +326,15 @@ impl DaemonController {
 
         let portal_cam = if config.tracking.camera_portal_enabled {
             match waytuber_portals::open_camera_pipewire_fd().await {
-                Ok(fd) => match PortalCameraHandle::start_from_portal_fd(
+                Ok(fd) => match PortalCameraHandle::start_from_portal_fd_with_tracker(
                     fd,
                     portal_cam_telemetry.clone(),
                     config.tracking.camera_device.clone(),
+                    make_native_tracker_factory(
+                        &config.tracking,
+                        paths.tracking_models_dir.clone(),
+                        sigrid_study.clone(),
+                    ),
                 ) {
                     Ok(h) => Some(h),
                     Err(err) => {
@@ -282,11 +369,12 @@ impl DaemonController {
             render_tx,
             render_thread: StdMutex::new(Some(render_thread)),
             exchange,
-            mic_meter,
+            microphone,
             vmc_state,
             portal_cam_telemetry,
             metrics,
             calibration_state,
+            sigrid_study,
             training_state,
             training_cancel,
             event_tx,
@@ -309,7 +397,6 @@ impl DaemonController {
             rs.pose = inner.config.pose.clone();
             rs.manual_expressions = inner.expression_weights.clone();
             rs.camera_enabled = inner.camera.is_some();
-            rs.camera_streaming = inner.camera.as_ref().is_some_and(|c| c.is_streaming());
         }
     }
 
@@ -319,6 +406,21 @@ impl DaemonController {
         let pipewire_node_id = inner.camera.as_ref().and_then(|c| c.node_id());
         let vmc_snap = self.vmc_state.snapshot();
 
+        if let Some(ref study) = self.sigrid_study {
+            let snap = study.snapshot();
+            self.metrics
+                .calibrated
+                .store(snap.profile_saved, Ordering::Relaxed);
+            if !snap.active {
+                if let Ok(mut rs) = self.render_state.lock() {
+                    if rs.calibration_active {
+                        rs.calibration_active = false;
+                        let debug = rs.tracking_config.debug_overlay || rs.training_capture_active;
+                        self.portal_cam_telemetry.set_debug_enabled(debug);
+                    }
+                }
+            }
+        }
         self.sync_render_flags(inner);
 
         DaemonStatus {
@@ -334,8 +436,8 @@ impl DaemonController {
             pose: inner.config.pose.clone(),
             tracking: TrackingStatus {
                 config: inner.config.tracking.clone(),
-                mic_connected: self.mic_meter.is_connected(),
-                mic_level: self.mic_meter.rms(),
+                mic_connected: self.microphone.is_connected(),
+                mic_level: self.microphone.level(),
                 vmc_listening: self.vmc_state.is_listening(),
                 vmc_packets_received: vmc_snap.packets_received,
                 camera_portal_active: self.portal_cam_telemetry.is_active(),
@@ -343,7 +445,7 @@ impl DaemonController {
                 active_camera_device: self.portal_cam_telemetry.active_device(),
                 calibrated: self.metrics.calibrated.load(Ordering::Relaxed),
                 eyes_model_loaded: self.metrics.eyes_model_loaded.load(Ordering::Relaxed),
-                tongue_model_loaded: self.metrics.tongue_model_loaded.load(Ordering::Relaxed),
+                objects_ready: inner.paths.tracking_models_dir.join(waytuber_tracking::OBJECT_WEIGHTS).exists(),
                 talking: self.metrics.talking.load(Ordering::Relaxed),
             },
             portals: inner.portals.clone(),
@@ -370,10 +472,6 @@ impl DaemonController {
 
     pub async fn status(&self) -> DaemonStatus {
         let mut inner = self.inner.lock().await;
-        let streaming = inner.camera.as_ref().is_some_and(|c| c.is_streaming());
-        if let Ok(mut rs) = self.render_state.lock() {
-            rs.camera_streaming = streaming;
-        }
         if inner.portals.camera {
             inner.portals.camera_present =
                 waytuber_portals::probe_capabilities().await.camera_present;
@@ -583,7 +681,7 @@ impl DaemonController {
         let mut inner = self.inner.lock().await;
 
         if cfg.mic_enabled && inner.mic.is_none() {
-            inner.mic = Some(MicMonitorHandle::start(self.mic_meter.clone())?);
+            inner.mic = Some(self.microphone.listen()?);
         } else if !cfg.mic_enabled {
             if let Some(m) = inner.mic.take() {
                 m.stop();
@@ -600,18 +698,24 @@ impl DaemonController {
             inner.vmc = Some(VmcReceiver::spawn(cfg.vmc_port, self.vmc_state.clone()).await?);
         }
 
-        let device_changed = inner.config.tracking.camera_device != cfg.camera_device;
-        if (!cfg.camera_portal_enabled || device_changed) && inner.portal_cam.is_some() {
+        let watched = |config: &TrackingConfig| (config.camera_device.clone(), config.objects);
+        let watch_changed = watched(&inner.config.tracking) != watched(&cfg);
+        if (!cfg.camera_portal_enabled || watch_changed) && inner.portal_cam.is_some() {
             if let Some(pc) = inner.portal_cam.take() {
                 pc.stop();
             }
         }
         if cfg.camera_portal_enabled && inner.portal_cam.is_none() {
             let fd = waytuber_portals::open_camera_pipewire_fd().await?;
-            inner.portal_cam = Some(PortalCameraHandle::start_from_portal_fd(
+            inner.portal_cam = Some(PortalCameraHandle::start_from_portal_fd_with_tracker(
                 fd,
                 self.portal_cam_telemetry.clone(),
                 cfg.camera_device.clone(),
+                make_native_tracker_factory(
+                    &cfg,
+                    inner.paths.tracking_models_dir.clone(),
+                    self.sigrid_study.clone(),
+                ),
             )?);
         }
 
@@ -634,6 +738,11 @@ impl DaemonController {
             Some(trimmed.to_string())
         };
         self.configure_tracking(cfg).await
+    }
+
+    pub async fn set_objects(&self, objects: ObjectsConfig) -> Result<DaemonStatus> {
+        let current = self.inner.lock().await.config.tracking.clone();
+        self.configure_tracking(TrackingConfig { objects, ..current }).await
     }
 
     pub async fn set_debug_overlay(&self, enabled: bool) -> Result<DaemonStatus> {
@@ -688,10 +797,21 @@ impl DaemonController {
             rs.calibration_active = true;
         }
         self.portal_cam_telemetry.set_debug_enabled(true);
+        if let Some(ref study) = self.sigrid_study {
+            study.set_live_detection(self.portal_cam_telemetry.face_detected(), 0);
+            return Ok(study.start());
+        }
         self.send_calibration_cmd(CalibrationCommand::Start).await
     }
 
     pub async fn calibration_next(&self) -> Result<CalibrationState> {
+        if let Some(ref study) = self.sigrid_study {
+            let st = study.advance();
+            if !st.active {
+                self.finish_calibration_flags().await;
+            }
+            return Ok(st);
+        }
         let st = self.send_calibration_cmd(CalibrationCommand::Next).await?;
         if !st.active {
             self.finish_calibration_flags().await;
@@ -700,10 +820,24 @@ impl DaemonController {
     }
 
     pub async fn calibration_back(&self) -> Result<CalibrationState> {
+        if let Some(ref study) = self.sigrid_study {
+            let st = study.back();
+            if !st.active {
+                self.finish_calibration_flags().await;
+            }
+            return Ok(st);
+        }
         self.send_calibration_cmd(CalibrationCommand::Back).await
     }
 
     pub async fn calibration_skip(&self) -> Result<CalibrationState> {
+        if let Some(ref study) = self.sigrid_study {
+            let st = study.advance();
+            if !st.active {
+                self.finish_calibration_flags().await;
+            }
+            return Ok(st);
+        }
         let st = self.send_calibration_cmd(CalibrationCommand::Skip).await?;
         if !st.active {
             self.finish_calibration_flags().await;
@@ -712,18 +846,48 @@ impl DaemonController {
     }
 
     pub async fn cancel_calibration(&self) -> Result<CalibrationState> {
+        if let Some(ref study) = self.sigrid_study {
+            let st = study.cancel();
+            self.finish_calibration_flags().await;
+            return Ok(st);
+        }
         let st = self.send_calibration_cmd(CalibrationCommand::Cancel).await?;
         self.finish_calibration_flags().await;
         Ok(st)
     }
 
     pub async fn reset_calibration(&self) -> Result<CalibrationState> {
+        if let Some(ref study) = self.sigrid_study {
+            let st = study.reset();
+            self.metrics.calibrated.store(false, Ordering::Relaxed);
+            self.finish_calibration_flags().await;
+            return Ok(st);
+        }
         let st = self.send_calibration_cmd(CalibrationCommand::Reset).await?;
         self.finish_calibration_flags().await;
         Ok(st)
     }
 
     pub fn calibration_state(&self) -> CalibrationState {
+        if let Some(ref study) = self.sigrid_study {
+            if !self.portal_cam_telemetry.face_detected() {
+                study.set_live_detection(false, 0);
+            }
+            let st = study.snapshot();
+            self.metrics
+                .calibrated
+                .store(st.profile_saved, Ordering::Relaxed);
+            if !st.active {
+                if let Ok(mut rs) = self.render_state.lock() {
+                    if rs.calibration_active {
+                        rs.calibration_active = false;
+                        let debug = rs.tracking_config.debug_overlay || rs.training_capture_active;
+                        self.portal_cam_telemetry.set_debug_enabled(debug);
+                    }
+                }
+            }
+            return st;
+        }
         self.calibration_state
             .lock()
             .map(|g| g.clone())
@@ -907,10 +1071,15 @@ impl DaemonController {
         if !inner.config.tracking.camera_portal_enabled || inner.portal_cam.is_some() {
             return;
         }
-        match PortalCameraHandle::start_from_portal_fd(
+        match PortalCameraHandle::start_from_portal_fd_with_tracker(
             fd,
             self.portal_cam_telemetry.clone(),
             preferred,
+            make_native_tracker_factory(
+                &inner.config.tracking,
+                inner.paths.tracking_models_dir.clone(),
+                self.sigrid_study.clone(),
+            ),
         ) {
             Ok(h) => {
                 tracing::info!("hot-plugged physical camera into face tracker");
@@ -1019,7 +1188,7 @@ fn spawn_render_thread(
     shared: Arc<StdMutex<SharedRenderState>>,
     rx: std::sync::mpsc::Receiver<RenderCommand>,
     exchange: Arc<FrameExchange>,
-    mic_meter: Arc<MicMeter>,
+    microphone: Microphone,
     vmc_state: VmcState,
     portal_telemetry: Arc<PortalCameraTelemetry>,
     metrics: Arc<RenderMetrics>,
@@ -1030,6 +1199,7 @@ fn spawn_render_thread(
         .name("waytuber-render".to_string())
         .spawn(move || {
             let mut engine = RenderEngine::new(init_w, init_h);
+            let mut mirror = Mirror::new(tracking_models_dir.join("flesh"), exchange.clone());
             let mut combiner = TrackingCombiner::new();
             match CalibrationProfile::load(&calibration_file) {
                 Ok(profile) => {
@@ -1050,9 +1220,6 @@ fn spawn_render_thread(
             metrics
                 .eyes_model_loaded
                 .store(personal_models.eyes.is_some(), Ordering::Relaxed);
-            metrics
-                .tongue_model_loaded
-                .store(personal_models.tongue.is_some(), Ordering::Relaxed);
             portal_telemetry.set_frame_capture_enabled(personal_models.has_any());
 
             let initial_dataset = RecordedDataset::load(&dataset_dir).unwrap_or_default();
@@ -1063,8 +1230,7 @@ fn spawn_render_thread(
 
             let start = Instant::now();
             let mut last_tick = Instant::now();
-            let mut fps_window_start = Instant::now();
-            let mut fps_window_frames = 0u32;
+            let mut pace = Pace::new();
             let mut rendered_initial = false;
 
             let handle_calibration = |action: CalibrationCommand,
@@ -1154,13 +1320,9 @@ fn spawn_render_thread(
                         metrics
                             .eyes_model_loaded
                             .store(models.eyes.is_some(), Ordering::Relaxed);
-                        metrics
-                            .tongue_model_loaded
-                            .store(models.tongue.is_some(), Ordering::Relaxed);
                         portal_telemetry.set_frame_capture_enabled(models.has_any());
                         tracing::info!(
                             eyes = models.eyes.is_some(),
-                            tongue = models.tongue.is_some(),
                             "hot-reloaded personal neural tracking models"
                         );
                         if let Ok(mut ts) = training_state.lock() {
@@ -1179,7 +1341,6 @@ fn spawn_render_thread(
                         let _ = std::fs::remove_file(tracking_models_dir.join("tongue.wtm.json"));
                         *models = PersonalModels::default();
                         metrics.eyes_model_loaded.store(false, Ordering::Relaxed);
-                        metrics.tongue_model_loaded.store(false, Ordering::Relaxed);
                         if let Ok(mut guard) = shared.lock() {
                             guard.training_capture_active = false;
                         }
@@ -1195,13 +1356,20 @@ fn spawn_render_thread(
                 st
             };
 
+            let mut asked = None;
             loop {
-                while let Ok(cmd) = rx.try_recv() {
+                if let Some(likeness) = mirror.studied() {
+                    engine.set_likeness(likeness);
+                }
+                for cmd in asked.take().into_iter().chain(rx.try_iter()) {
                     match cmd {
                         RenderCommand::LoadModel { entry, reply } => {
                             let res = engine
                                 .load_model(&entry)
                                 .map(|info| (info, engine.backend_label()));
+                            if res.is_ok() {
+                                mirror.face(entry);
+                            }
                             rendered_initial = false;
                             let _ = reply.send(res);
                         }
@@ -1215,7 +1383,7 @@ fn spawn_render_thread(
                                 &dataset_dir,
                                 &shared,
                                 &exchange,
-                                &mic_meter,
+                                &microphone,
                                 &vmc_state,
                                 &portal_telemetry,
                                 &metrics,
@@ -1223,6 +1391,8 @@ fn spawn_render_thread(
                                 &training_state,
                                 start.elapsed().as_secs_f32(),
                                 1.0 / 30.0,
+                                None,
+                                &mut pace,
                             )
                             .and_then(|_| {
                                 engine.last_frame().save_png(&path)?;
@@ -1263,83 +1433,21 @@ fn spawn_render_thread(
                     }
                 }
 
-                let (should_render, fps) = {
+                let should_render = {
                     let guard = shared.lock().expect("render state lock");
                     let active = guard.calibration_active
                         || guard.training_capture_active
                         || (guard.camera_enabled
-                            && (guard.camera_streaming || !guard.camera_config.lazy_render));
-                    (active || !rendered_initial, guard.camera_config.fps.clamp(5, 120))
+                            && (exchange.screen().is_some() || !guard.camera_config.lazy_render));
+                    portal_telemetry.set_watched(active);
+                    active || !rendered_initial
                 };
 
                 if !should_render {
                     metrics.fps_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                    match rx.recv_timeout(Duration::from_millis(30)) {
-                        Ok(cmd) => match cmd {
-                            RenderCommand::LoadModel { entry, reply } => {
-                                let res = engine
-                                    .load_model(&entry)
-                                    .map(|info| (info, engine.backend_label()));
-                                rendered_initial = false;
-                                let _ = reply.send(res);
-                            }
-                            RenderCommand::Snapshot { path, reply } => {
-                                let res = render_once(
-                                    &mut engine,
-                                    &mut combiner,
-                                    &mut training_capture,
-                                    &personal_models,
-                                    &calibration_file,
-                                    &dataset_dir,
-                                    &shared,
-                                    &exchange,
-                                    &mic_meter,
-                                    &vmc_state,
-                                    &portal_telemetry,
-                                    &metrics,
-                                    &calibration_state,
-                                    &training_state,
-                                    start.elapsed().as_secs_f32(),
-                                    1.0 / 30.0,
-                                )
-                                .and_then(|_| {
-                                    engine.last_frame().save_png(&path)?;
-                                    Ok(path.to_string_lossy().into_owned())
-                                });
-                                let _ = reply.send(res);
-                            }
-                            RenderCommand::Calibration { action, reply } => {
-                                let st = handle_calibration(
-                                    action,
-                                    &mut combiner,
-                                    &calibration_file,
-                                    &shared,
-                                    &portal_telemetry,
-                                    &metrics,
-                                    &calibration_state,
-                                );
-                                let _ = reply.send(st);
-                            }
-                            RenderCommand::Training { action, reply } => {
-                                let st = handle_training(
-                                    action,
-                                    &mut training_capture,
-                                    &mut personal_models,
-                                    &tracking_models_dir,
-                                    &dataset_dir,
-                                    &shared,
-                                    &portal_telemetry,
-                                    &metrics,
-                                    &training_state,
-                                );
-                                let _ = reply.send(st);
-                            }
-                            RenderCommand::Recalibrate => {
-                                combiner.recalibrate();
-                            }
-                            RenderCommand::Shutdown => return,
-                        },
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    match rx.recv_timeout(IDLE_POLL) {
+                        Ok(command) => asked = Some(command),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                     }
                     continue;
@@ -1351,8 +1459,9 @@ fn spawn_render_thread(
                     .as_secs_f32()
                     .clamp(0.001, 0.1);
                 last_tick = frame_start;
+                let period = viewed_as(&shared, &exchange).frame_period();
 
-                if let Err(err) = render_once(
+                let shown = render_once(
                     &mut engine,
                     &mut combiner,
                     &mut training_capture,
@@ -1361,7 +1470,7 @@ fn spawn_render_thread(
                     &dataset_dir,
                     &shared,
                     &exchange,
-                    &mic_meter,
+                    &microphone,
                     &vmc_state,
                     &portal_telemetry,
                     &metrics,
@@ -1369,29 +1478,19 @@ fn spawn_render_thread(
                     &training_state,
                     start.elapsed().as_secs_f32(),
                     dt,
-                ) {
-                    tracing::error!("frame render error: {err:#}");
-                } else {
-                    rendered_initial = true;
-                    fps_window_frames += 1;
-                    metrics.frames_rendered.fetch_add(1, Ordering::Relaxed);
+                    rendered_initial.then(|| PortalCameraTelemetry::soonest_after(frame_start, period)),
+                    &mut pace,
+                );
+                match shown {
+                    Ok(()) => rendered_initial = true,
+                    Err(err) => tracing::error!("frame render error: {err:#}"),
                 }
 
-                let window_elapsed = fps_window_start.elapsed().as_secs_f32();
-                if window_elapsed >= 1.0 {
-                    let fps_val = fps_window_frames as f32 / window_elapsed;
-                    metrics
-                        .fps_bits
-                        .store(fps_val.to_bits(), Ordering::Relaxed);
-                    fps_window_frames = 0;
-                    fps_window_start = Instant::now();
+                if let Some(fps) = pace.second_passed() {
+                    metrics.fps_bits.store(fps.to_bits(), Ordering::Relaxed);
                 }
 
-                let target_frame_dur = Duration::from_nanos(1_000_000_000u64 / fps as u64);
-                let elapsed = frame_start.elapsed();
-                if elapsed < target_frame_dur {
-                    thread::sleep(target_frame_dur - elapsed);
-                }
+                portal_telemetry.await_frame_time(frame_start, period);
             }
         })?;
     Ok(handle)
@@ -1407,7 +1506,7 @@ fn render_once(
     dataset_dir: &PathBuf,
     shared: &Arc<StdMutex<SharedRenderState>>,
     exchange: &Arc<FrameExchange>,
-    mic_meter: &Arc<MicMeter>,
+    microphone: &Microphone,
     vmc_state: &VmcState,
     portal_telemetry: &Arc<PortalCameraTelemetry>,
     metrics: &Arc<RenderMetrics>,
@@ -1415,11 +1514,14 @@ fn render_once(
     training_state: &Arc<StdMutex<TrainingState>>,
     time_sec: f32,
     dt: f32,
+    until: Option<Instant>,
+    pace: &mut Pace,
 ) -> Result<()> {
-    let (cam_cfg, track_cfg, pose, manual_expressions, cal_active, train_cap_active) = {
+    let started = Instant::now();
+    let cam_cfg = viewed_as(shared, exchange);
+    let (track_cfg, pose, manual_expressions, cal_active, train_cap_active) = {
         let guard = shared.lock().expect("render state lock");
         (
-            guard.camera_config.clone(),
             guard.tracking_config.clone(),
             guard.pose.clone(),
             guard.manual_expressions.clone(),
@@ -1429,12 +1531,11 @@ fn render_once(
     };
 
     let show_debug = track_cfg.debug_overlay || cal_active || train_cap_active;
-    let mut face_sample = portal_telemetry.sample();
-    let latest_frame = if show_debug || train_cap_active || personal_models.has_any() {
-        portal_telemetry.latest_frame()
-    } else {
-        None
-    };
+    let TrackedFrame {
+        sample: mut face_sample,
+        image: latest_frame,
+        filmed,
+    } = portal_telemetry.latest(cam_cfg.frame_period());
 
     if training_capture.active {
         let emote_completed = training_capture.tick(dt, latest_frame.as_deref(), &face_sample);
@@ -1471,8 +1572,8 @@ fn render_once(
     }
 
     let ext = ExternalTrackingInput {
-        mic_rms: mic_meter.rms(),
-        mic_zcr: mic_meter.zcr(),
+        mic_rms: microphone.level(),
+        mouth: microphone.mouth(),
         face: face_sample.clone(),
         vmc: vmc_state.snapshot(),
         manual_expressions,
@@ -1481,26 +1582,41 @@ fn render_once(
     let tracking = combiner.update(dt, &track_cfg, pose.frozen, &ext);
     metrics.talking.store(tracking.talking, Ordering::Relaxed);
 
-    engine.render_frame(
-        cam_cfg.width,
-        cam_cfg.height,
-        cam_cfg.background,
+    let ctx = RenderContext {
+        width: cam_cfg.width,
+        height: cam_cfg.height,
+        background: cam_cfg.background,
         time_sec,
         dt,
-        tracking,
-        &pose,
-    )?;
-    if show_debug {
-        waytuber_render::debug_overlay::draw_debug_overlay(
-            engine.last_frame_mut(),
-            latest_frame.as_deref(),
-            &face_sample,
-            tracking,
-        );
+        filmed,
+        until,
+    };
+    let mut developed = engine.develop_frame(&ctx, tracking, &pose)?;
+    while developed {
+        if show_debug {
+            waytuber_render::debug_overlay::draw_debug_overlay(
+                engine.last_frame_mut(),
+                latest_frame.as_deref(),
+                &face_sample,
+                tracking,
+            );
+        }
+        let fb = engine.last_frame();
+        portal_telemetry.await_show_time(started, cam_cfg.frame_period());
+        exchange.update_rgba(fb.width, fb.height, &fb.rgba);
+        pace.note(fb.filmed);
+        metrics.frames_rendered.fetch_add(1, Ordering::Relaxed);
+        developed = until.map_or(Ok(false), |until| engine.catch_up(until))?;
     }
-    let fb = engine.last_frame();
-    exchange.update_rgba(fb.width, fb.height, &fb.rgba);
     Ok(())
+}
+
+fn viewed_as(shared: &StdMutex<SharedRenderState>, exchange: &FrameExchange) -> CameraConfig {
+    let own = shared.lock().expect("render state lock").camera_config.clone();
+    match exchange.screen() {
+        Some(Screen { width, height, fps }) => CameraConfig { width, height, fps, ..own },
+        None => own,
+    }
 }
 
 pub struct WaytuberDbus {
@@ -1780,13 +1896,7 @@ impl WaytuberDbus {
         camera_portal_enabled: bool,
         idle_enabled: bool,
     ) -> fdo::Result<String> {
-        let (camera_device, debug_overlay) = {
-            let inner = self.controller.inner.lock().await;
-            (
-                inner.config.tracking.camera_device.clone(),
-                inner.config.tracking.debug_overlay,
-            )
-        };
+        let current = self.controller.inner.lock().await.config.tracking.clone();
         let st = self
             .controller
             .configure_tracking(TrackingConfig {
@@ -1797,8 +1907,7 @@ impl WaytuberDbus {
                 vmc_port,
                 camera_portal_enabled,
                 idle_enabled,
-                camera_device,
-                debug_overlay,
+                ..current
             })
             .await
             .map_err(to_fdo_err)?;
@@ -1809,6 +1918,15 @@ impl WaytuberDbus {
         let st = self
             .controller
             .set_tracking_camera(device)
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn set_objects(&self, props: bool, camera_cutouts: bool) -> fdo::Result<String> {
+        let st = self
+            .controller
+            .set_objects(ObjectsConfig { props, camera_cutouts })
             .await
             .map_err(to_fdo_err)?;
         serde_json::to_string(&st).map_err(|e| fdo::Error::Failed(e.to_string()))

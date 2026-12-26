@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 pub struct PreviewFrame {
     pub width: u32,
@@ -19,6 +20,7 @@ pub struct PreviewFrame {
 
 pub struct PreviewReceiver {
     frame: Arc<Mutex<Option<PreviewFrame>>>,
+    last_frame_at: Arc<Mutex<Option<Instant>>>,
     seq: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     tx: Option<pw::channel::Sender<()>>,
@@ -28,11 +30,13 @@ pub struct PreviewReceiver {
 impl PreviewReceiver {
     pub fn start() -> Self {
         let frame = Arc::new(Mutex::new(None));
+        let last_frame_at = Arc::new(Mutex::new(None));
         let seq = Arc::new(AtomicU64::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (tx, rx) = pw::channel::channel::<()>();
 
         let frame_c = frame.clone();
+        let last_c = last_frame_at.clone();
         let seq_c = seq.clone();
         let shut_c = shutdown.clone();
         let thread = thread::Builder::new()
@@ -40,8 +44,8 @@ impl PreviewReceiver {
             .spawn(move || {
                 pw::init();
                 while !shut_c.load(Ordering::Relaxed) {
-                    if run_pw_stream(&frame_c, &seq_c, &shut_c).is_err() {
-                        thread::sleep(std::time::Duration::from_millis(600));
+                    if run_pw_stream(&frame_c, &last_c, &seq_c, &shut_c).is_err() {
+                        thread::sleep(Duration::from_millis(500));
                     } else {
                         break;
                     }
@@ -52,11 +56,20 @@ impl PreviewReceiver {
 
         Self {
             frame,
+            last_frame_at,
             seq,
             shutdown,
             tx: Some(tx),
             thread,
         }
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.last_frame_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
     }
 
     pub fn take_if_newer(&self, last_seq: u64) -> Option<(u32, u32, Vec<u8>, u64)> {
@@ -88,6 +101,7 @@ impl Drop for PreviewReceiver {
 
 fn run_pw_stream(
     frame_slot: &Arc<Mutex<Option<PreviewFrame>>>,
+    last_frame_at: &Arc<Mutex<Option<Instant>>>,
     seq: &Arc<AtomicU64>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<()> {
@@ -95,8 +109,23 @@ fn run_pw_stream(
     let context = pw::context::ContextBox::new(mainloop.loop_(), None)?;
     let core = context.connect(None)?;
 
+    let stream_failed = Rc::new(Cell::new(false));
+    let failed_core = stream_failed.clone();
+    let _core_err = core
+        .add_listener_local()
+        .error(move |id, _, _, _| {
+            if id == 0 {
+                failed_core.set(true);
+            }
+        })
+        .register();
+
     let target_serial = Rc::new(std::cell::RefCell::new(None::<String>));
+    let target_global_id = Rc::new(Cell::new(None::<u32>));
     let target_cb = target_serial.clone();
+    let target_id_cb = target_global_id.clone();
+    let target_id_rem = target_global_id.clone();
+    let failed_rem = stream_failed.clone();
     let registry = core.get_registry()?;
     let _reg_listener = registry
         .add_listener_local()
@@ -111,7 +140,13 @@ fn run_pw_stream(
                         .map(String::from)
                         .unwrap_or_else(|| global.id.to_string());
                     *target_cb.borrow_mut() = Some(s);
+                    target_id_cb.set(Some(global.id));
                 }
+            }
+        })
+        .global_remove(move |id| {
+            if target_id_rem.get() == Some(id) {
+                failed_rem.set(true);
             }
         })
         .register();
@@ -153,14 +188,26 @@ fn run_pw_stream(
     let width_cell = Rc::new(Cell::new(1280u32));
     let height_cell = Rc::new(Cell::new(720u32));
     let format_cell = Rc::new(Cell::new(spa::param::video::VideoFormat::BGRA));
+    let seen_streaming = Rc::new(Cell::new(false));
     let w_cb = width_cell.clone();
     let h_cb = height_cell.clone();
     let f_cb = format_cell.clone();
+    let failed_cb = stream_failed.clone();
+    let seen_cb = seen_streaming.clone();
     let slot_cb = frame_slot.clone();
+    let last_cb = last_frame_at.clone();
     let seq_cb = seq.clone();
+    let local_last = Rc::new(Cell::new(Instant::now()));
+    let local_last_proc = local_last.clone();
 
     let _listener = stream
         .add_local_listener_with_user_data(())
+        .state_changed(move |_, _, _old, new| match new {
+            pw::stream::StreamState::Streaming => seen_cb.set(true),
+            pw::stream::StreamState::Error(_) => failed_cb.set(true),
+            pw::stream::StreamState::Unconnected if seen_cb.get() => failed_cb.set(true),
+            _ => {}
+        })
         .param_changed(move |stream, _, id, param| {
             if id != spa::param::ParamType::Format.as_raw() {
                 return;
@@ -198,6 +245,11 @@ fn run_pw_stream(
             }
             let fmt = format_cell.get();
             if let Some(rgba) = convert_to_rgba(raw, w, h, fmt) {
+                let now = Instant::now();
+                local_last_proc.set(now);
+                if let Ok(mut ts) = last_cb.try_lock() {
+                    *ts = Some(now);
+                }
                 let next_seq = seq_cb.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Ok(mut guard) = slot_cb.try_lock() {
                     *guard = Some(PreviewFrame {
@@ -250,10 +302,19 @@ fn run_pw_stream(
         &mut params,
     )?;
 
-    while !shutdown.load(Ordering::Relaxed) {
+    let connected_at = Instant::now();
+    while !shutdown.load(Ordering::Relaxed) && !stream_failed.get() {
         mainloop
             .loop_()
-            .iterate(pw::loop_::Timeout::Finite(std::time::Duration::from_millis(30)));
+            .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(30)));
+        if seen_streaming.get() && local_last.get().elapsed() > Duration::from_secs(3) {
+            stream_failed.set(true);
+        } else if !seen_streaming.get() && connected_at.elapsed() > Duration::from_secs(3) {
+            stream_failed.set(true);
+        }
+    }
+    if stream_failed.get() {
+        anyhow::bail!("PipeWire preview stream disconnected");
     }
     Ok(())
 }
@@ -314,8 +375,7 @@ fn convert_to_rgba(
 
 fn build_buffers_pod() -> Vec<u8> {
     let data_types = (1 << spa::buffer::DataType::MemPtr.as_raw())
-        | (1 << spa::buffer::DataType::MemFd.as_raw())
-        | (1 << spa::buffer::DataType::DmaBuf.as_raw());
+        | (1 << spa::buffer::DataType::MemFd.as_raw());
     let obj = spa::pod::Object {
         type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
         id: spa::param::ParamType::Buffers.as_raw(),
@@ -335,7 +395,13 @@ fn build_buffers_pod() -> Vec<u8> {
             spa::pod::Property {
                 key: spa::sys::SPA_PARAM_BUFFERS_dataType,
                 flags: spa::pod::PropertyFlags::empty(),
-                value: spa::pod::Value::Int(data_types),
+                value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Flags {
+                        default: data_types,
+                        flags: vec![data_types],
+                    },
+                ))),
             },
         ],
     };
@@ -343,4 +409,35 @@ fn build_buffers_pod() -> Vec<u8> {
         .expect("serializing buffers pod")
         .0
         .into_inner()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_preview_receiver_gets_non_black_frame_when_enabled() {
+        if std::env::var("WAYTUBER_TEST_LIVE_PREVIEW").ok().as_deref() != Some("1") {
+            return;
+        }
+        let mut recv = PreviewReceiver::start();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(frame) = recv.take_if_newer(0) {
+                got = Some(frame);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        recv.stop();
+        let (w, h, rgba, seq) = got.expect("expected live PipeWire preview frame from waytuber-camera");
+        assert!(w >= 320 && h >= 240, "unexpected dimensions {w}x{h}");
+        assert!(seq >= 1);
+        let first = &rgba[0..4];
+        assert!(
+            rgba.chunks_exact(4).any(|p| p != first),
+            "preview frame was completely uniform/black"
+        );
+    }
 }

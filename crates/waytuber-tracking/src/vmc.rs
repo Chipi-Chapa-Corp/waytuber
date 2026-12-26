@@ -124,12 +124,13 @@ fn vmc_bone_to_vrm_name(raw: &str) -> String {
 }
 
 fn osc_f32(arg: &OscType) -> f32 {
-    match arg {
+    let value = match arg {
         OscType::Float(v) => *v,
         OscType::Double(v) => *v as f32,
         OscType::Int(v) => *v as f32,
         _ => 0.0,
-    }
+    };
+    if value.is_finite() { value } else { 0.0 }
 }
 
 pub struct VmcReceiver {
@@ -219,5 +220,23 @@ mod tests {
         assert!((snap.head_pitch + 0.1).abs() < 0.01);
         assert_eq!(snap.blendshapes.get("joy").copied(), Some(0.8));
         assert_eq!(snap.packets_received, 3);
+    }
+
+    #[test]
+    fn numbers_out_of_range_from_a_foreign_app_are_not_taken_over() {
+        let state = VmcState::new();
+        let say = |addr: &str, name: &str, numbers: usize| {
+            let numbers = std::iter::repeat_n(OscType::Float(f32::NAN), numbers);
+            let args = std::iter::once(OscType::String(name.into())).chain(numbers).collect();
+            state.apply_packet(&OscPacket::Message(OscMessage { addr: addr.into(), args }));
+        };
+        say("/VMC/Ext/Bone/Pos", "Head", 7);
+        say("/VMC/Ext/Bone/Pos", "Spine", 7);
+        say("/VMC/Ext/Blend/Val", "Joy", 1);
+        say("/VMC/Ext/Blend/Apply", "", 0);
+        let seen = state.snapshot();
+        assert_eq!([seen.head_yaw, seen.head_pitch, seen.head_roll], [0.0; 3]);
+        assert_eq!(seen.bone_rotations["spine"], [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(seen.blendshapes["joy"], 0.0);
     }
 }

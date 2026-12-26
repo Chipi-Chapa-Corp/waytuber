@@ -26,7 +26,9 @@ directories = "6.0"
 futures-util = "0.3"
 glam = { version = "0.34", features = ["serde"] }
 gltf = { version = "1.4", features = ["import", "utils", "names", "extras"] }
+half = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "tls-rustls", "api-24", "webgpu"] }
 pipewire = "0.10"
 pollster = "1.0"
 rosc = "0.11"
@@ -39,6 +41,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 wgpu = "31.0"
 zbus = { version = "6.8", default-features = false, features = ["tokio"] }
+zune-jpeg = "0.5"
 
 waytuber-core = { path = "crates/waytuber-core" }
 waytuber-render = { path = "crates/waytuber-render" }

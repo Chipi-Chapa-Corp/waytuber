@@ -1,4 +1,5 @@
 use crate::onnx_export::{OnnxCnnSpec, OnnxConvLayer, OnnxLinearLayer, export_cnn_onnx};
+use crate::steady::smoothstep;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -13,7 +14,7 @@ use waytuber_core::{
 
 pub const EYE_H: usize = 32;
 pub const EYE_W: usize = 48;
-pub const MOUTH_SIDE: usize = 48;
+const FAMILIAR: [f32; 2] = [0.21, 0.45];
 
 pub struct EmoteSpec {
     pub id: &'static str,
@@ -22,48 +23,36 @@ pub struct EmoteSpec {
     pub target: u32,
 }
 
-pub const EMOTES: [EmoteSpec; 7] = [
+pub const EMOTES: [EmoteSpec; 5] = [
     EmoteSpec {
         id: "neutral",
         title: "Neutral face",
-        instruction: "Look naturally at the screen with relaxed eyes and closed mouth",
-        target: 36,
+        instruction: "Look naturally at the camera with relaxed eyes and closed mouth",
+        target: 30,
     },
     EmoteSpec {
         id: "blink",
-        title: "Blink both eyes",
-        instruction: "Close both eyes gently and blink slowly several times",
-        target: 36,
+        title: "Both eyes closed",
+        instruction: "Hold both eyes gently closed",
+        target: 30,
     },
     EmoteSpec {
         id: "wink_left",
         title: "Wink left eye",
-        instruction: "Hold your left eye closed while keeping your right eye open",
-        target: 36,
+        instruction: "Hold your left eye closed and right eye open",
+        target: 30,
     },
     EmoteSpec {
         id: "wink_right",
         title: "Wink right eye",
-        instruction: "Hold your right eye closed while keeping your left eye open",
-        target: 36,
+        instruction: "Hold your right eye closed and left eye open",
+        target: 30,
     },
     EmoteSpec {
-        id: "mouth_clean",
-        title: "Open mouth & smile",
-        instruction: "Open your mouth wide and smile — keep your tongue inside",
-        target: 36,
-    },
-    EmoteSpec {
-        id: "tongue",
-        title: "Stick tongue out",
-        instruction: "Stick your tongue out straight, then move it left and right",
-        target: 44,
-    },
-    EmoteSpec {
-        id: "expressions",
-        title: "Brows & expressions",
-        instruction: "Raise eyebrows wide, furrow them angry, and pucker your lips",
-        target: 40,
+        id: "eyes_wide",
+        title: "Eyes wide open",
+        instruction: "Open both eyes as wide as possible (surprised)",
+        target: 30,
     },
 ];
 
@@ -336,30 +325,6 @@ impl CompactCnn {
         }
     }
 
-    pub fn new_tongue(seed: u64) -> Self {
-        let mut rng = Rng::new(seed);
-        let convs = vec![
-            Conv2d::new(3, 12, 2, &mut rng),
-            Conv2d::new(12, 20, 2, &mut rng),
-            Conv2d::new(20, 28, 2, &mut rng),
-        ];
-        // 48x48 -> 24x24 -> 12x12 -> 6x6 -> avgpool2 -> 3x3 -> 28*9 = 252
-        let fc1 = Linear::new(28 * 3 * 3, 32, &mut rng);
-        let fc2 = Linear::new(32, 2, &mut rng);
-        Self {
-            in_c: 3,
-            in_h: MOUTH_SIDE,
-            in_w: MOUTH_SIDE,
-            convs,
-            pool_kernel: 2,
-            fc1,
-            fc2,
-            val_loss: 0.0,
-            val_score: 0.0,
-            samples: 0,
-        }
-    }
-
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
         let mut cur = x.to_vec();
         let mut h = self.in_h;
@@ -379,14 +344,6 @@ impl CompactCnn {
     pub fn predict_eye_openness(&self, eye_gray: &[u8]) -> f32 {
         let x = normalize_patch_u8(eye_gray, 1);
         self.forward(&x)[0].clamp(0.0, 1.6)
-    }
-
-    pub fn predict_tongue(&self, mouth_rgb: &[u8]) -> (f32, f32) {
-        let x = normalize_patch_rgb_chw(mouth_rgb, MOUTH_SIDE, MOUTH_SIDE);
-        let raw = self.forward(&x);
-        let out_prob = sigmoid(raw[0]);
-        let side = raw[1].tanh();
-        (out_prob, side)
     }
 
     pub fn export_onnx(&self, model_name: &str, input_name: &str, output_name: &str, path: &Path) -> Result<()> {
@@ -442,7 +399,6 @@ impl CompactCnn {
         &self,
         x: &[f32],
         target: &[f32],
-        is_tongue: bool,
         grads: &mut CnnGrads,
     ) -> f32 {
         let mut acts = Vec::with_capacity(self.convs.len() + 1);
@@ -461,18 +417,7 @@ impl CompactCnn {
         let h1 = self.fc1.forward(&pooled, true);
         let out = self.fc2.forward(&h1, false);
 
-        let (loss, d_out) = if is_tongue {
-            let p = sigmoid(out[0]);
-            let y = target[0];
-            let eps = 1e-6;
-            let bce = -(y * (p + eps).ln() + (1.0 - y) * (1.0 - p + eps).ln());
-            let side = out[1].tanh();
-            let side_err = side - target[1];
-            let side_loss = y * 0.5 * side_err * side_err;
-            let d0 = p - y;
-            let d1 = y * side_err * (1.0 - side * side);
-            (bce + side_loss, vec![d0, d1])
-        } else {
+        let (loss, d_out) = {
             let err = out[0] - target[0];
             let beta = 0.2f32;
             let abs_e = err.abs();
@@ -613,7 +558,6 @@ fn count_params(cnn: &CompactCnn) -> usize {
 fn train_cnn<F>(
     cnn: &mut CompactCnn,
     samples: &[(Vec<f32>, Vec<f32>)],
-    is_tongue: bool,
     epochs: u32,
     base_lr: f32,
     cancel: &AtomicBool,
@@ -625,7 +569,7 @@ where
     if samples.len() < 12 {
         return Err(anyhow!("not enough recorded samples ({}) to train", samples.len()));
     }
-    let mut rng = Rng::new(if is_tongue { 0x7096_0E11 } else { 0xE7E5_0011 });
+    let mut rng = Rng::new(0xE7E5_0011);
     let mut order: Vec<usize> = (0..samples.len()).collect();
     rng.shuffle(&mut order);
 
@@ -658,11 +602,7 @@ where
                 .iter()
                 .map(|&idx| {
                     let (ref x, ref y) = samples[idx];
-                    if is_tongue {
-                        augment_mouth_chw(x, y, &mut rng)
-                    } else {
-                        (augment_eye_hw(x, &mut rng), y.clone())
-                    }
+                    (augment_eye_hw(x, &mut rng), y.clone())
                 })
                 .collect();
 
@@ -675,7 +615,7 @@ where
                         let mut g = cnn_ref.zero_grads();
                         let mut l = 0.0f32;
                         for (ax, ay) in slice {
-                            l += cnn_ref.accum_sample_grad(ax, ay, is_tongue, &mut g);
+                            l += cnn_ref.accum_sample_grad(ax, ay, &mut g);
                         }
                         (g, l)
                     }));
@@ -697,20 +637,9 @@ where
         for &idx in val_idx {
             let (ref x, ref y) = samples[idx];
             let out = cnn.forward(x);
-            if is_tongue {
-                let p = sigmoid(out[0]);
-                let eps = 1e-6;
-                val_loss_sum += -(y[0] * (p + eps).ln() + (1.0 - y[0]) * (1.0 - p + eps).ln());
-                let pred_pos = p >= 0.5;
-                let true_pos = y[0] >= 0.5;
-                if pred_pos == true_pos {
-                    metric_acc += 1.0;
-                }
-            } else {
-                let err = (out[0] - y[0]).abs();
-                val_loss_sum += err;
-                metric_acc += (1.0 - err).clamp(0.0, 1.0);
-            }
+            let err = (out[0] - y[0]).abs();
+            val_loss_sum += err;
+            metric_acc += (1.0 - err).clamp(0.0, 1.0);
         }
         last_val_loss = val_loss_sum / val_idx.len().max(1) as f32;
         last_val_score = (metric_acc / val_idx.len().max(1) as f32).clamp(0.0, 1.0);
@@ -729,7 +658,6 @@ pub struct RecordedSample {
     pub emote: String,
     pub left_eye: Vec<u8>,
     pub right_eye: Vec<u8>,
-    pub mouth_rgb: Vec<u8>,
     pub blink_left_raw: f32,
     pub blink_right_raw: f32,
     pub jaw_open_raw: f32,
@@ -749,7 +677,10 @@ impl RecordedDataset {
         }
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("reading dataset {}", path.display()))?;
-        serde_json::from_str(&raw).context("parsing dataset.json")
+        let mut ds: Self = serde_json::from_str(&raw).context("parsing dataset.json")?;
+        ds.samples
+            .retain(|s| EMOTES.iter().any(|e| e.id == s.emote));
+        Ok(ds)
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -771,12 +702,19 @@ impl RecordedDataset {
     }
 }
 
+#[derive(Debug, Default)]
+struct PersonalSmooth {
+    init_eyes: bool,
+    open_l: f32,
+    open_r: f32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersonalModels {
     pub eyes: Option<CompactCnn>,
-    pub tongue: Option<CompactCnn>,
     pub eyes_onnx: String,
-    pub tongue_onnx: String,
+    #[serde(skip)]
+    smooth: Arc<Mutex<PersonalSmooth>>,
 }
 
 impl PersonalModels {
@@ -784,19 +722,15 @@ impl PersonalModels {
         let eyes = fs::read_to_string(dir.join("eyes.wtm.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<CompactCnn>(&s).ok());
-        let tongue = fs::read_to_string(dir.join("tongue.wtm.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<CompactCnn>(&s).ok());
         Self {
             eyes,
-            tongue,
             eyes_onnx: dir.join("eyes.onnx").to_string_lossy().into_owned(),
-            tongue_onnx: dir.join("tongue.onnx").to_string_lossy().into_owned(),
+            smooth: Arc::new(Mutex::new(PersonalSmooth::default())),
         }
     }
 
     pub fn has_any(&self) -> bool {
-        self.eyes.is_some() || self.tongue.is_some()
+        self.eyes.is_some()
     }
 
     pub fn summaries(&self) -> Vec<TrainedModelSummary> {
@@ -812,17 +746,6 @@ impl PersonalModels {
                 active: true,
             });
         }
-        if let Some(ref t) = self.tongue {
-            out.push(TrainedModelSummary {
-                name: "tongue.onnx".to_string(),
-                onnx_path: self.tongue_onnx.clone(),
-                samples: t.samples,
-                val_loss: t.val_loss,
-                val_score: t.val_score,
-                score_label: format!("{:.0}% acc", t.val_score * 100.0),
-                active: true,
-            });
-        }
         out
     }
 
@@ -834,15 +757,31 @@ impl PersonalModels {
             return;
         };
         let (w, h, ref rgb) = *rgb_frame;
+        let familiar = 1.0 - smoothstep(sample.head_yaw.abs().max(sample.head_pitch.abs()), FAMILIAR[0], FAMILIAR[1]);
+        let blend = |own: f32, general: f32| general + (own - general) * familiar;
         if let Some(ref eye_net) = self.eyes {
             let left_patch = extract_eye_crop(rgb, w as usize, h as usize, crops.left_eye, crops.roll, false);
             let right_patch = extract_eye_crop(rgb, w as usize, h as usize, crops.right_eye, crops.roll, true);
-            let open_l = eye_net.predict_eye_openness(&left_patch);
-            let open_r = eye_net.predict_eye_openness(&right_patch);
-            let blink_l = ((0.90 - open_l) / 0.82).clamp(0.0, 1.0);
-            let blink_r = ((0.90 - open_r) / 0.82).clamp(0.0, 1.0);
-            let wide_l = ((open_l - 1.08) / 0.38).clamp(0.0, 1.0);
-            let wide_r = ((open_r - 1.08) / 0.38).clamp(0.0, 1.0);
+            let raw_l = eye_net.predict_eye_openness(&left_patch);
+            let raw_r = eye_net.predict_eye_openness(&right_patch);
+            let (open_l, open_r) = if let Ok(mut sm) = self.smooth.lock() {
+                if !sm.init_eyes {
+                    sm.open_l = raw_l;
+                    sm.open_r = raw_r;
+                    sm.init_eyes = true;
+                } else {
+                    let a = 0.55f32;
+                    sm.open_l += (raw_l - sm.open_l) * a;
+                    sm.open_r += (raw_r - sm.open_r) * a;
+                }
+                (sm.open_l, sm.open_r)
+            } else {
+                (raw_l, raw_r)
+            };
+            let blink_l = blend(((0.90 - open_l) / 0.82).clamp(0.0, 1.0), sample.blink_left);
+            let blink_r = blend(((0.90 - open_r) / 0.82).clamp(0.0, 1.0), sample.blink_right);
+            let wide_l = ((open_l - 1.06) / 0.34).clamp(0.0, 1.0);
+            let wide_r = ((open_r - 1.06) / 0.34).clamp(0.0, 1.0);
             sample.blink_left = blink_l;
             sample.blink_right = blink_r;
             sample.arkit.insert("eyeBlinkLeft".into(), blink_l);
@@ -853,12 +792,12 @@ impl PersonalModels {
             if wide_r > 0.02 {
                 sample.arkit.insert("eyeWideRight".into(), wide_r);
             }
-        }
-        if let Some(ref tongue_net) = self.tongue {
-            let mouth_patch = extract_mouth_crop(rgb, w as usize, h as usize, crops.mouth, crops.roll);
-            let (prob, _side) = tongue_net.predict_tongue(&mouth_patch);
-            let out_val = ((prob - 0.35) / 0.55).clamp(0.0, 1.0);
-            sample.arkit.insert("tongueOut".into(), out_val);
+            if sample.native_direct {
+                let morph_l = if blink_l > 0.05 { blink_l } else { -0.36 * wide_l };
+                let morph_r = if blink_r > 0.05 { blink_r } else { -0.36 * wide_r };
+                sample.raw_morphs.insert("blinkL".into(), morph_l);
+                sample.raw_morphs.insert("blinkR".into(), morph_r);
+            }
         }
     }
 }
@@ -875,69 +814,35 @@ where
     fs::create_dir_all(out_dir)?;
 
     let mut eye_samples: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
-    let mut tongue_samples: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
 
     for s in &dataset.samples {
         if s.left_eye.len() == EYE_W * EYE_H && s.right_eye.len() == EYE_W * EYE_H {
-            let (tl, tr) = match s.emote.as_str() {
-                "neutral" => (1.0f32, 1.0f32),
-                "blink" => {
-                    let closed = if s.blink_left_raw.max(s.blink_right_raw) > 0.35 {
-                        0.0
-                    } else {
-                        (1.0 - s.blink_left_raw.max(s.blink_right_raw) * 1.6).clamp(0.0, 0.45)
-                    };
-                    (closed, closed)
-                }
-                "wink_left" => (0.0, 1.0),
-                "wink_right" => (1.0, 0.0),
-                "expressions" => {
-                    let wide = s
-                        .arkit
-                        .get("browInnerUp")
-                        .copied()
-                        .unwrap_or(0.0)
-                        .max(s.arkit.get("eyeWideLeft").copied().unwrap_or(0.0));
-                    let v = (1.0 + wide * 0.42).clamp(0.85, 1.45);
-                    (v, v)
-                }
-                _ => (
-                    (1.0 - s.blink_left_raw).clamp(0.15, 1.15),
-                    (1.0 - s.blink_right_raw).clamp(0.15, 1.15),
-                ),
-            };
-            eye_samples.push((normalize_patch_u8(&s.left_eye, 1), vec![tl]));
-            eye_samples.push((normalize_patch_u8(&s.right_eye, 1), vec![tr]));
-        }
-
-        if s.mouth_rgb.len() == MOUTH_SIDE * MOUTH_SIDE * 3 {
-            let target = match s.emote.as_str() {
-                "tongue" => Some(vec![1.0f32, 0.0f32]),
-                "neutral" | "mouth_clean" | "expressions" => Some(vec![0.0f32, 0.0f32]),
+            let eye_target = match s.emote.as_str() {
+                "neutral" => Some((1.0f32, 1.0f32)),
+                "blink" => Some((0.0f32, 0.0f32)),
+                "wink_left" => Some((0.0f32, 1.0f32)),
+                "wink_right" => Some((1.0f32, 0.0f32)),
+                "eyes_wide" => Some((1.38f32, 1.38f32)),
                 _ => None,
             };
-            if let Some(t) = target {
-                tongue_samples.push((
-                    normalize_patch_rgb_chw(&s.mouth_rgb, MOUTH_SIDE, MOUTH_SIDE),
-                    t,
-                ));
+            if let Some((tl, tr)) = eye_target {
+                eye_samples.push((normalize_patch_u8(&s.left_eye, 1), vec![tl]));
+                eye_samples.push((normalize_patch_u8(&s.right_eye, 1), vec![tr]));
             }
         }
     }
 
     let eye_epochs = 28u32;
-    let tongue_epochs = 28u32;
 
     let mut eye_net = CompactCnn::new_eye(0x5191_0001);
     train_cnn(
         &mut eye_net,
         &eye_samples,
-        false,
         eye_epochs,
         3.5e-3,
         cancel,
         |ep, tot, loss, score| {
-            let overall = 0.5 * (ep as f32 / tot.max(1) as f32);
+            let overall = ep as f32 / tot.max(1) as f32;
             on_progress("Training eyes.onnx", ep, tot, overall, loss, score);
         },
     )?;
@@ -949,32 +854,10 @@ where
         serde_json::to_string(&eye_net)?,
     )?;
 
-    let mut tongue_net = CompactCnn::new_tongue(0x5191_0002);
-    train_cnn(
-        &mut tongue_net,
-        &tongue_samples,
-        true,
-        tongue_epochs,
-        3.0e-3,
-        cancel,
-        |ep, tot, loss, score| {
-            let overall = 0.5 + 0.5 * (ep as f32 / tot.max(1) as f32);
-            on_progress("Training tongue.onnx", ep, tot, overall, loss, score);
-        },
-    )?;
-
-    let tongue_onnx_path = out_dir.join("tongue.onnx");
-    tongue_net.export_onnx("waytuber_tongue", "mouth", "tongue", &tongue_onnx_path)?;
-    fs::write(
-        out_dir.join("tongue.wtm.json"),
-        serde_json::to_string(&tongue_net)?,
-    )?;
-
     Ok(PersonalModels {
         eyes: Some(eye_net),
-        tongue: Some(tongue_net),
         eyes_onnx: eyes_onnx_path.to_string_lossy().into_owned(),
-        tongue_onnx: tongue_onnx_path.to_string_lossy().into_owned(),
+        smooth: Arc::new(Mutex::new(PersonalSmooth::default())),
     })
 }
 
@@ -1007,37 +890,6 @@ pub fn extract_eye_crop(
             let [r, g, b] = sample_rgb_bilinear(rgb, w, h, sx, sy);
             let luma = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 255.0) as u8;
             out[oy * EYE_W + ox] = luma;
-        }
-    }
-    out
-}
-
-pub fn extract_mouth_crop(
-    rgb: &[u8],
-    w: usize,
-    h: usize,
-    box_norm: [f32; 4],
-    roll: f32,
-) -> Vec<u8> {
-    let cx = box_norm[0] * w as f32;
-    let cy = box_norm[1] * h as f32;
-    let side = (box_norm[2] * w as f32).max(box_norm[3] * h as f32).max(24.0);
-    let cos_r = roll.cos();
-    let sin_r = roll.sin();
-    let mut out = vec![0u8; MOUTH_SIDE * MOUTH_SIDE * 3];
-    for oy in 0..MOUTH_SIDE {
-        let ny = (oy as f32 + 0.5) / MOUTH_SIDE as f32 - 0.5;
-        for ox in 0..MOUTH_SIDE {
-            let nx = (ox as f32 + 0.5) / MOUTH_SIDE as f32 - 0.5;
-            let lx = nx * side;
-            let ly = ny * side;
-            let sx = cx + lx * cos_r - ly * sin_r;
-            let sy = cy + lx * sin_r + ly * cos_r;
-            let [r, g, b] = sample_rgb_bilinear(rgb, w, h, sx, sy);
-            let idx = (oy * MOUTH_SIDE + ox) * 3;
-            out[idx] = r.clamp(0.0, 255.0) as u8;
-            out[idx + 1] = g.clamp(0.0, 255.0) as u8;
-            out[idx + 2] = b.clamp(0.0, 255.0) as u8;
         }
     }
     out
@@ -1085,29 +937,6 @@ fn normalize_patch_u8(data: &[u8], _channels: usize) -> Vec<f32> {
     data.iter().map(|&v| (v as f32 - mean) / std).collect()
 }
 
-fn normalize_patch_rgb_chw(rgb: &[u8], h: usize, w: usize) -> Vec<f32> {
-    let n = rgb.len().max(1) as f32;
-    let mean = rgb.iter().map(|&v| v as f32).sum::<f32>() / n;
-    let var = rgb
-        .iter()
-        .map(|&v| {
-            let d = v as f32 - mean;
-            d * d
-        })
-        .sum::<f32>()
-        / n;
-    let std = var.sqrt() + 6.0;
-    let plane = h * w;
-    let mut out = vec![0.0f32; 3 * plane];
-    for i in 0..plane {
-        let base = i * 3;
-        out[i] = (rgb[base] as f32 - mean) / std;
-        out[plane + i] = (rgb[base + 1] as f32 - mean) / std;
-        out[2 * plane + i] = (rgb[base + 2] as f32 - mean) / std;
-    }
-    out
-}
-
 fn augment_eye_hw(x: &[f32], rng: &mut Rng) -> Vec<f32> {
     let dx = rng.range_i32(-2, 2);
     let dy = rng.range_i32(-2, 2);
@@ -1122,39 +951,6 @@ fn augment_eye_hw(x: &[f32], rng: &mut Rng) -> Vec<f32> {
         }
     }
     out
-}
-
-fn augment_mouth_chw(x: &[f32], y: &[f32], rng: &mut Rng) -> (Vec<f32>, Vec<f32>) {
-    let flip = rng.next_f32() < 0.5;
-    let dx = rng.range_i32(-2, 2);
-    let dy = rng.range_i32(-2, 2);
-    let gain = 1.0 + rng.normal() * 0.14;
-    let bias = rng.normal() * 0.12;
-    let plane = MOUTH_SIDE * MOUTH_SIDE;
-    let mut out = vec![0.0f32; x.len()];
-    for ch in 0..3 {
-        let ch_gain = gain * (1.0 + rng.normal() * 0.08);
-        let off = ch * plane;
-        for row in 0..MOUTH_SIDE {
-            let sy = (row as i32 + dy).clamp(0, MOUTH_SIDE as i32 - 1) as usize;
-            for col in 0..MOUTH_SIDE {
-                let raw_x = if flip { MOUTH_SIDE - 1 - col } else { col };
-                let sx = (raw_x as i32 + dx).clamp(0, MOUTH_SIDE as i32 - 1) as usize;
-                out[off + row * MOUTH_SIDE + col] =
-                    x[off + sy * MOUTH_SIDE + sx] * ch_gain + bias + rng.normal() * 0.05;
-            }
-        }
-    }
-    let mut ny = y.to_vec();
-    if flip && ny.len() > 1 {
-        ny[1] = -ny[1];
-    }
-    (out, ny)
-}
-
-#[inline]
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x.clamp(-20.0, 20.0)).exp())
 }
 
 struct Rng(u64);
@@ -1303,13 +1099,11 @@ impl TrainingCaptureSession {
 
         let left_eye = extract_eye_crop(rgb, *w as usize, *h as usize, crops.left_eye, crops.roll, false);
         let right_eye = extract_eye_crop(rgb, *w as usize, *h as usize, crops.right_eye, crops.roll, true);
-        let mouth_rgb = extract_mouth_crop(rgb, *w as usize, *h as usize, crops.mouth, crops.roll);
 
         self.dataset.samples.push(RecordedSample {
             emote: spec.id.to_string(),
             left_eye,
             right_eye,
-            mouth_rgb,
             blink_left_raw: face.blink_left,
             blink_right_raw: face.blink_right,
             jaw_open_raw: face.arkit.get("jawOpen").copied().unwrap_or(face.mouth_aa),
@@ -1433,7 +1227,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trains_eye_and_tongue_cnns_and_exports_valid_onnx() {
+    fn trains_an_eye_cnn_and_exports_valid_onnx() {
         let mut dataset = RecordedDataset::default();
 
         let make_eye = |open: bool, bright: i16| -> Vec<u8> {
@@ -1457,64 +1251,24 @@ mod tests {
             img
         };
 
-        let make_mouth = |tongue: bool, bright: i16| -> Vec<u8> {
-            let mut img = vec![0u8; MOUTH_SIDE * MOUTH_SIDE * 3];
-            for y in 0..MOUTH_SIDE {
-                for x in 0..MOUTH_SIDE {
-                    let dy = (y as f32 - 26.0) / 12.0;
-                    let dx = (x as f32 - 24.0) / 15.0;
-                    let in_mouth = dx * dx + dy * dy < 1.0;
-                    let (r, g, b) = if in_mouth && tongue {
-                        (230i16, 105, 115)
-                    } else if in_mouth {
-                        (35, 22, 24)
-                    } else {
-                        (185, 145, 125)
-                    };
-                    let idx = (y * MOUTH_SIDE + x) * 3;
-                    img[idx] = (r + bright).clamp(0, 255) as u8;
-                    img[idx + 1] = (g + bright).clamp(0, 255) as u8;
-                    img[idx + 2] = (b + bright).clamp(0, 255) as u8;
-                }
-            }
-            img
-        };
-
-        for i in 0..24 {
+        for i in 0..16 {
             let b = ((i % 5) as i16 - 2) * 8;
-            dataset.samples.push(RecordedSample {
-                emote: "neutral".into(),
-                left_eye: make_eye(true, b),
-                right_eye: make_eye(true, b),
-                mouth_rgb: make_mouth(false, b),
-                blink_left_raw: 0.05,
-                blink_right_raw: 0.05,
-                jaw_open_raw: 0.05,
-                arkit: BTreeMap::new(),
-            });
-            dataset.samples.push(RecordedSample {
-                emote: "blink".into(),
-                left_eye: make_eye(false, b),
-                right_eye: make_eye(false, b),
-                mouth_rgb: make_mouth(false, b),
-                blink_left_raw: 0.9,
-                blink_right_raw: 0.9,
-                jaw_open_raw: 0.05,
-                arkit: BTreeMap::new(),
-            });
-            dataset.samples.push(RecordedSample {
-                emote: "tongue".into(),
-                left_eye: make_eye(true, b),
-                right_eye: make_eye(true, b),
-                mouth_rgb: make_mouth(true, b),
-                blink_left_raw: 0.05,
-                blink_right_raw: 0.05,
-                jaw_open_raw: 0.5,
-                arkit: BTreeMap::new(),
-            });
+            let push = |ds: &mut RecordedDataset, emote: &str, le: Vec<u8>, re: Vec<u8>| {
+                ds.samples.push(RecordedSample {
+                    emote: emote.into(),
+                    left_eye: le,
+                    right_eye: re,
+                    blink_left_raw: 0.05,
+                    blink_right_raw: 0.05,
+                    jaw_open_raw: 0.4,
+                    arkit: BTreeMap::new(),
+                });
+            };
+            push(&mut dataset, "neutral", make_eye(true, b), make_eye(true, b));
+            push(&mut dataset, "blink", make_eye(false, b), make_eye(false, b));
         }
 
-        let dir = std::env::temp_dir().join("waytuber_test_personal_models");
+        let dir = std::env::temp_dir().join(format!("waytuber-personal-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let cancel = AtomicBool::new(false);
         let models = train_from_dataset(&dataset, &dir, &cancel, |_, _, _, _, _, _| {})
@@ -1526,16 +1280,8 @@ mod tests {
         assert!(open_pred > 0.75, "open eye should predict >0.75, got {open_pred}");
         assert!(shut_pred < 0.30, "closed eye should predict <0.30, got {shut_pred}");
 
-        let tongue_net = models.tongue.as_ref().expect("tongue net");
-        let (t_yes, _) = tongue_net.predict_tongue(&make_mouth(true, 0));
-        let (t_no, _) = tongue_net.predict_tongue(&make_mouth(false, 0));
-        assert!(t_yes > 0.75, "tongue out should predict >0.75, got {t_yes}");
-        assert!(t_no < 0.25, "no tongue should predict <0.25, got {t_no}");
-
         let eyes_onnx = fs::read(dir.join("eyes.onnx")).expect("eyes.onnx saved");
-        let tongue_onnx = fs::read(dir.join("tongue.onnx")).expect("tongue.onnx saved");
         assert!(eyes_onnx.len() > 20_000, "eyes.onnx should contain weights");
-        assert!(tongue_onnx.len() > 25_000, "tongue.onnx should contain weights");
         assert!(eyes_onnx.windows(8).any(|w| w == b"waytuber"));
         let _ = fs::remove_dir_all(&dir);
     }

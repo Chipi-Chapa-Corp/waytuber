@@ -6,6 +6,7 @@ RUN dnf -y install \
     clang \
     clang-devel \
     gcc \
+    gcc-c++ \
     pkg-config \
     pipewire-devel \
     dbus-devel \
@@ -15,7 +16,12 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --locked --bin waytuberd --bin waytuber
+RUN cargo build --release --bin waytuberd --bin waytuber \
+    && mkdir -p /out-libs \
+    && for f in /src/target/release/libonnxruntime* /src/target/release/libwebgpu*; do \
+         [ -e "$f" ] && cp -L "$f" /out-libs/; \
+       done \
+    && ls -lh /out-libs
 
 FROM registry.fedoraproject.org/fedora:44 AS runtime
 
@@ -24,28 +30,17 @@ RUN dnf -y install \
     mesa-vulkan-drivers \
     vulkan-loader \
     dbus-libs \
-    python3 \
-    python3-pip \
+    libstdc++ \
+    libgomp \
     libGL \
     glib2 \
-    curl \
-    && pip3 install --no-cache-dir --no-deps mediapipe==1.5.0 \
-    && pip3 install --no-cache-dir numpy absl-py flatbuffers certifi opencv-python-headless matplotlib \
-    && mkdir -p /usr/local/share/waytuber/models /usr/local/libexec \
-    && curl -fsSL "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task" \
-       -o /usr/local/share/waytuber/face_landmarker.task \
-    && curl -fsSL "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task" \
-       -o /usr/local/share/waytuber/pose_landmarker_lite.task \
-    && curl -fsSL "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task" \
-       -o /usr/local/share/waytuber/hand_landmarker.task \
+    && mkdir -p /usr/local/share/waytuber/models /usr/local/lib \
     && dnf clean all
-
-ENV MPLCONFIGDIR=/tmp/matplotlib
 
 COPY --from=builder /src/target/release/waytuberd /usr/local/bin/waytuberd
 COPY --from=builder /src/target/release/waytuber /usr/local/bin/waytuber
+COPY --from=builder /out-libs/ /usr/lib64/
 COPY assets/Seed-san.vrm /usr/local/share/waytuber/models/Seed-san.vrm
-COPY scripts/waytuber-face-tracker.py /usr/local/libexec/waytuber-face-tracker
-RUN chmod 0755 /usr/local/libexec/waytuber-face-tracker
+RUN ldconfig
 
 ENTRYPOINT ["/usr/local/bin/waytuberd"]
